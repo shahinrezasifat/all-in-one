@@ -271,8 +271,6 @@ class _RequiredUpdateDialogState extends State<_RequiredUpdateDialog>
     final total = _total;
     final progress = total == null ? null : (_received / total).clamp(0.0, 1.0);
     final sections = _releaseSections(widget.update.notes);
-    final summary =
-        sections.expand((section) => section.lines).firstOrNull ?? '';
     // The main app is unmounted while the mandatory update is visible.
     return PopScope(
       canPop: false,
@@ -420,141 +418,14 @@ class _RequiredUpdateDialogState extends State<_RequiredUpdateDialog>
                                       color: bodyText,
                                     ),
                                   ),
-                                  if (widget.update.notes.isNotEmpty) ...[
-                                    SizedBox(height: 14),
-                                    Container(
-                                      padding: EdgeInsets.all(14),
-                                      decoration: BoxDecoration(
-                                        color: isDark
-                                            ? context.palette.tint(
-                                                context.palette.card,
-                                                .05,
-                                              )
-                                            : context.palette.background,
-                                        borderRadius: BorderRadius.circular(14),
-                                        border: Border.all(
-                                          color: context.palette.border,
-                                        ),
-                                      ),
-                                      child: Column(
-                                        crossAxisAlignment:
-                                            CrossAxisAlignment.start,
-                                        children: [
-                                          Row(
-                                            children: [
-                                              Icon(
-                                                Icons.article_outlined,
-                                                size: 16,
-                                                color: accent,
-                                              ),
-                                              SizedBox(width: 8),
-                                              Text(
-                                                "WHAT'S NEW",
-                                                style: TextStyle(
-                                                  fontSize: 10.5,
-                                                  fontWeight: FontWeight.w800,
-                                                  letterSpacing: 1,
-                                                  color: accent,
-                                                ),
-                                              ),
-                                            ],
-                                          ),
-                                          SizedBox(height: 8),
-                                          if (sections.any(
-                                                (section) =>
-                                                    section.title.isNotEmpty,
-                                              ) ||
-                                              _showFullNotes)
-                                            ConstrainedBox(
-                                              constraints: const BoxConstraints(
-                                                maxHeight: 205,
-                                              ),
-                                              child: SingleChildScrollView(
-                                                child: Column(
-                                                  crossAxisAlignment:
-                                                      CrossAxisAlignment
-                                                          .stretch,
-                                                  children: [
-                                                    for (final section
-                                                        in sections) ...[
-                                                      if (section
-                                                          .title
-                                                          .isNotEmpty)
-                                                        Padding(
-                                                          padding:
-                                                              const EdgeInsets.only(
-                                                                top: 8,
-                                                                bottom: 5,
-                                                              ),
-                                                          child: Text(
-                                                            section.title,
-                                                            style: TextStyle(
-                                                              fontWeight:
-                                                                  FontWeight
-                                                                      .w800,
-                                                              color: context
-                                                                  .palette
-                                                                  .textPrimary,
-                                                            ),
-                                                          ),
-                                                        ),
-                                                      for (final line
-                                                          in section.lines)
-                                                        Padding(
-                                                          padding:
-                                                              const EdgeInsets.only(
-                                                                bottom: 5,
-                                                              ),
-                                                          child: Text(
-                                                            section
-                                                                    .title
-                                                                    .isEmpty
-                                                                ? line
-                                                                : '•  $line',
-                                                            style: TextStyle(
-                                                              fontSize: 12.5,
-                                                              height: 1.4,
-                                                              color: bodyText,
-                                                            ),
-                                                          ),
-                                                        ),
-                                                    ],
-                                                  ],
-                                                ),
-                                              ),
-                                            )
-                                          else
-                                            Text(
-                                              summary,
-                                              maxLines: 1,
-                                              overflow: TextOverflow.ellipsis,
-                                              style: TextStyle(
-                                                fontSize: 12.5,
-                                                height: 1.45,
-                                                color: bodyText,
-                                              ),
-                                            ),
-                                          if (!sections.any(
-                                                (section) =>
-                                                    section.title.isNotEmpty,
-                                              ) &&
-                                              (summary != widget.update.notes ||
-                                                  summary.length > 45))
-                                            TextButton(
-                                              onPressed: () => setState(
-                                                () => _showFullNotes =
-                                                    !_showFullNotes,
-                                              ),
-                                              child: Text(
-                                                _showFullNotes
-                                                    ? 'Show less'
-                                                    : 'Read release notes',
-                                              ),
-                                            ),
-                                        ],
+                                  if (widget.update.notes.isNotEmpty)
+                                    _buildReleaseNotes(
+                                      context,
+                                      sections,
+                                      () => setState(
+                                        () => _showFullNotes = !_showFullNotes,
                                       ),
                                     ),
-                                  ],
                                   if (_downloading || _ready) ...[
                                     const SizedBox(height: 16),
                                     Text(
@@ -783,6 +654,174 @@ class _RequiredUpdateDialogState extends State<_RequiredUpdateDialog>
             ],
           ),
         ),
+      ),
+    );
+  }
+}
+
+extension on _RequiredUpdateDialogState {
+  Widget _buildReleaseNotes(
+    BuildContext context,
+    List<({String title, List<String> lines})> sections,
+    VoidCallback onToggleFullNotes,
+  ) {
+    final p = context.palette;
+    final titled = sections.where((s) => s.title.isNotEmpty).toList();
+    final summary = sections.expand((s) => s.lines).firstOrNull ?? '';
+    final hasSections = titled.isNotEmpty || _showFullNotes;
+
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 14),
+      child: Container(
+        padding: const EdgeInsets.all(14),
+        decoration: BoxDecoration(
+          color: p.tint(p.card, p.isDark ? 0.04 : 0.5),
+          borderRadius: BorderRadius.circular(18),
+          border: Border.all(color: p.border),
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Row(
+              children: [
+                Icon(Icons.auto_awesome_rounded, size: 16, color: p.primary),
+                const SizedBox(width: 8),
+                Text(
+                  "WHAT'S NEW",
+                  style: TextStyle(
+                    fontSize: 10.5,
+                    fontWeight: FontWeight.w800,
+                    letterSpacing: 1,
+                    color: p.primary,
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 12),
+            if (!hasSections)
+              Text(
+                summary,
+                style: TextStyle(
+                  fontSize: 12.5,
+                  height: 1.45,
+                  color: p.textSecondary,
+                ),
+              ),
+            if (hasSections)
+              ConstrainedBox(
+                constraints: const BoxConstraints(maxHeight: 238),
+                child: AnimatedSize(
+                  duration: const Duration(milliseconds: 280),
+                  curve: Curves.easeOutCubic,
+                  child: SingleChildScrollView(
+                    physics: const BouncingScrollPhysics(),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        for (final (index, section) in titled.indexed)
+                          TweenAnimationBuilder<double>(
+                            tween: Tween(begin: 0, end: 1),
+                            duration: Duration(
+                              milliseconds: 260 + index * 70,
+                            ),
+                            curve: Curves.easeOutCubic,
+                            builder: (context, value, child) => Opacity(
+                              opacity: value,
+                              child: Transform.translate(
+                                offset: Offset(0, (1 - value) * 9),
+                                child: child,
+                              ),
+                            ),
+                            child: _releaseSectionCard(p, section),
+                          ),
+                        if (titled.isEmpty)
+                          for (final line in sections.expand((s) => s.lines))
+                            Padding(
+                              padding: const EdgeInsets.only(bottom: 6),
+                              child: Text(
+                                '•  $line',
+                                style: TextStyle(
+                                  fontSize: 12.3,
+                                  height: 1.4,
+                                  color: p.textSecondary,
+                                ),
+                              ),
+                            ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            if (!hasSections &&
+                (summary != widget.update.notes || summary.length > 45))
+              Align(
+                alignment: Alignment.centerLeft,
+                child: TextButton(
+                  onPressed: onToggleFullNotes,
+                  child: Text(
+                    _showFullNotes ? 'Show less' : 'Read release notes',
+                  ),
+                ),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _releaseSectionCard(
+    AppPalette p,
+    ({String title, List<String> lines}) section,
+  ) {
+    return Container(
+      margin: const EdgeInsets.only(bottom: 10),
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: p.tint(p.background, p.isDark ? 0.38 : 0.55),
+        borderRadius: BorderRadius.circular(15),
+        border: Border.all(color: p.tint(p.primary, 0.16)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Container(
+                width: 3,
+                height: 14,
+                decoration: BoxDecoration(
+                  color: p.primary,
+                  borderRadius: BorderRadius.circular(3),
+                ),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  section.title,
+                  style: TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w800,
+                    letterSpacing: 0.2,
+                    color: p.primary,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 9),
+          for (final line in section.lines)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 7),
+              child: Text(
+                '•  $line',
+                style: TextStyle(
+                  fontSize: 12.3,
+                  height: 1.4,
+                  color: p.textSecondary,
+                ),
+              ),
+            ),
+        ],
       ),
     );
   }

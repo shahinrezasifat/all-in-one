@@ -12,6 +12,7 @@ import '../services/extractor_service.dart';
 import '../services/movie_repository_service.dart';
 import '../services/permission_service.dart';
 import '../services/playback_controls.dart';
+import '../services/player_service.dart';
 import '../services/preference_service.dart';
 import '../services/provider_engine/provider_engine_service.dart';
 import '../services/provider_engine/provider_models.dart';
@@ -72,6 +73,7 @@ class _MpvPlayerScreenState extends State<MpvPlayerScreen>
   late String _currentQuality;
 
   bool _mini = false;
+  bool _fillMode = true;
   double _zoom = 1.0;
   double _zoomStart = 1.0;
   bool _completionPromptShown = false;
@@ -163,7 +165,10 @@ class _MpvPlayerScreenState extends State<MpvPlayerScreen>
       });
     }
 
-    _applyPlayerOrientation(true);
+    // Start in portrait. Landscape is only requested for an explicit
+    // fullscreen toggle — forcing it here desynchronised the Flutter layout
+    // from a portrait device and rotated the whole control HUD.
+    _applyPlayerOrientation(false);
     if (widget.trailerOnly) {
       unawaited(_playTrailer());
     } else if (widget.isLiveTv) {
@@ -252,10 +257,13 @@ class _MpvPlayerScreenState extends State<MpvPlayerScreen>
     return h;
   }
 
-  Future<void> _loadCurrentSource({
+  /// Returns true only when a non-empty URL was actually handed to libmpv.
+  Future<bool> _loadCurrentSource({
     MovieSource? source,
     double? position,
   }) async {
+    // A previous route can be popped while a live-server probe is in flight.
+    if (!mounted) return false;
     final request = ++_sourceRequest;
     final active = source ?? _currentSource;
     final url = active.streamUrl.isNotEmpty
@@ -270,8 +278,10 @@ class _MpvPlayerScreenState extends State<MpvPlayerScreen>
       _isAnalyzingServers = false;
     });
     if (url.isEmpty) {
-      setState(() => _videoErrorMessage = 'This source has no playable URL.');
-      return;
+      if (mounted) {
+        setState(() => _videoErrorMessage = 'This source has no playable URL.');
+      }
+      return false;
     }
     final uri = Uri.tryParse(url);
     final isRemote =
@@ -279,8 +289,10 @@ class _MpvPlayerScreenState extends State<MpvPlayerScreen>
         uri.host.isNotEmpty &&
         ['http', 'https'].contains(uri.scheme);
     if (!isRemote && !File(url).existsSync()) {
-      setState(() => _videoErrorMessage = 'The local file no longer exists.');
-      return;
+      if (mounted) {
+        setState(() => _videoErrorMessage = 'The local file no longer exists.');
+      }
+      return false;
     }
     await _mpv.load(
       path: url,
@@ -288,7 +300,7 @@ class _MpvPlayerScreenState extends State<MpvPlayerScreen>
       position: widget.isLiveTv || widget.trailerOnly ? 0 : start,
       isLive: widget.isLiveTv,
     );
-    if (request != _sourceRequest) return;
+    if (!mounted || request != _sourceRequest) return false;
     // If nothing loads within the window, treat the server as dead.
     _failoverWatchdog?.cancel();
     _failoverWatchdog = Timer(const Duration(seconds: 18), () {
@@ -298,6 +310,54 @@ class _MpvPlayerScreenState extends State<MpvPlayerScreen>
         _failForward();
       }
     });
+    return true;
+  }
+
+  List<String> _liveUrlVariants(String url) {
+    final uri = Uri.tryParse(url.trim());
+    if (uri == null ||
+        !['http', 'https'].contains(uri.scheme) ||
+        uri.host.isEmpty) {
+      return [url.trim()];
+    }
+    final alternate = uri
+        .replace(scheme: uri.scheme == 'http' ? 'https' : 'http')
+        .toString();
+    return alternate == url.trim() ? [url.trim()] : [url.trim(), alternate];
+  }
+
+  /// Probes a live URL cheaply before handing it to libmpv, trying both
+  /// http/https variants and a header-light request when needed. Returns a
+  /// source with the working URL, or null when every variant is dead.
+  Future<MovieSource?> _probeLiveSource(MovieSource source) async {
+    final original = source.streamUrl.isNotEmpty
+        ? source.streamUrl
+        : source.downloadUrl;
+    for (final url in _liveUrlVariants(original)) {
+      final headers = _headersFor(source, url);
+      if (await StreamFallbackService.probeLiveStream(
+        url,
+        headers: headers,
+      )) {
+        return url == original
+            ? source
+            : source.copyWith(streamUrl: url, downloadUrl: url);
+      }
+      final light = <String, String>{
+        'User-Agent': headers['User-Agent'] ?? 'Mozilla/5.0',
+        'Accept': '*/*',
+      };
+      if (await StreamFallbackService.probeLiveStream(url, headers: light)) {
+        return url == original
+            ? source
+            : source.copyWith(
+                streamUrl: url,
+                downloadUrl: url,
+                headers: light,
+              );
+      }
+    }
+    return null;
   }
 
   Future<void> _connectLiveTv({bool resetFailures = false}) async {
@@ -327,6 +387,23 @@ class _MpvPlayerScreenState extends State<MpvPlayerScreen>
               !_failedSourceKeys.contains(StreamFallbackService.sourceKey(s)),
         )
         .toList();
+    _lastProviderReports = unique.values
+        .map(
+          (s) => ProviderStreamReport(
+            source: s,
+            reachable: !_failedSourceKeys.contains(
+              StreamFallbackService.sourceKey(s),
+            ),
+            validStream: false,
+            latencyMs: 0,
+            statusText: _failedSourceKeys.contains(
+              StreamFallbackService.sourceKey(s),
+            )
+                ? 'Failed'
+                : 'Untested',
+          ),
+        )
+        .toList();
     setState(() {
       _isAnalyzingServers = queue.isNotEmpty;
       _analyzingStatus = 'Connecting to ${queue.length} channel link(s)…';
@@ -343,14 +420,64 @@ class _MpvPlayerScreenState extends State<MpvPlayerScreen>
           _analyzingStatus =
               'Trying ${source.serverName.isEmpty ? 'channel stream' : source.serverName}…';
         });
-        await _loadCurrentSource(source: source, position: 0);
-        // Give libmpv a moment to report a hard failure before trying the next.
-        await Future<void>.delayed(const Duration(milliseconds: 600));
+        final candidate = await _probeLiveSource(source);
         if (!mounted) return;
-        if (_mpv.error == null) {
+        if (candidate == null) {
+          _failedSourceKeys.add(StreamFallbackService.sourceKey(source));
+          continue;
+        }
+        final loaded = await _loadCurrentSource(source: candidate, position: 0);
+        if (!mounted) return;
+        if (!loaded) {
+          _failedSourceKeys.add(StreamFallbackService.sourceKey(source));
+          continue;
+        }
+        // Wait for a real result instead of firing `loadfile replace` at the
+        // next server every 600ms. Overlapping HLS loads were destabilising
+        // libmpv and could tear down the player (and the app) mid-load.
+        var settled = false;
+        for (var tick = 0; tick < 25; tick++) {
+          await Future<void>.delayed(const Duration(milliseconds: 200));
+          if (!mounted) return;
+          final isPlayingOrLoaded = _mpv.duration > 0 ||
+              _mpv.position > 0 ||
+              _mpv.width > 0 ||
+              (_mpv.isPlaying && !_mpv.isBuffering);
+          if (_mpv.error != null || isPlayingOrLoaded) {
+            settled = true;
+            break;
+          }
+        }
+        final isConnected = _mpv.error == null &&
+            (_mpv.duration > 0 ||
+                _mpv.position > 0 ||
+                _mpv.width > 0 ||
+                _mpv.isPlaying ||
+                !settled);
+        if (isConnected) {
+          _lastProviderReports = unique.values
+              .map(
+                (s) => ProviderStreamReport(
+                  source: s,
+                  reachable: !_failedSourceKeys.contains(
+                    StreamFallbackService.sourceKey(s),
+                  ),
+                  validStream: s == source,
+                  latencyMs: 0,
+                  statusText: s == source
+                      ? 'Connected'
+                      : (_failedSourceKeys.contains(
+                              StreamFallbackService.sourceKey(s),
+                            )
+                          ? 'Failed'
+                          : 'Untested'),
+                ),
+              )
+              .toList();
           setState(() {
             _isAnalyzingServers = false;
             _analyzingStatus = '';
+            _videoErrorMessage = null;
           });
           _analysisInFlight = false;
           return;
@@ -358,10 +485,27 @@ class _MpvPlayerScreenState extends State<MpvPlayerScreen>
         _failedSourceKeys.add(StreamFallbackService.sourceKey(source));
       }
       if (!mounted) return;
+      _lastProviderReports = unique.values
+          .map(
+            (s) => ProviderStreamReport(
+              source: s,
+              reachable: !_failedSourceKeys.contains(
+                StreamFallbackService.sourceKey(s),
+              ),
+              validStream: false,
+              latencyMs: 0,
+              statusText: _failedSourceKeys.contains(
+                StreamFallbackService.sourceKey(s),
+              )
+                  ? 'Failed'
+                  : 'Untested',
+            ),
+          )
+          .toList();
       setState(() {
         _isAnalyzingServers = false;
         _videoErrorMessage =
-            'Could not connect to this channel. Tap Retry to try again.';
+            'All live servers are unavailable right now. Tap Retry to try again.';
       });
     } finally {
       _analysisInFlight = false;
@@ -419,6 +563,7 @@ class _MpvPlayerScreenState extends State<MpvPlayerScreen>
           _analyzingStatus = 'Trying "${candidate.serverName}"…';
         });
         await _loadCurrentSource(source: candidate);
+        if (!mounted || request != _sourceRequest) return;
         await Future<void>.delayed(const Duration(milliseconds: 700));
         if (!mounted || request != _sourceRequest) return;
         if (_mpv.error == null && _mpv.duration > 0) {
@@ -831,8 +976,37 @@ class _MpvPlayerScreenState extends State<MpvPlayerScreen>
       _zoom = 1.0;
       _showControls = true;
     });
-    _applyPlayerOrientation(!value);
+    // Restoring from mini always returns to portrait, never forced landscape.
+    _applyPlayerOrientation(false);
     _resetControlsTimer();
+  }
+
+  /// Back / minimise: hand playback to the global popup and close this route,
+  /// so the page underneath becomes visible again instead of staying covered
+  /// by this screen's opaque Scaffold.
+  Future<void> _minimizeToPopup() async {
+    if (_videoErrorMessage != null || widget.isLiveTv) {
+      if (mounted) Navigator.of(context).pop();
+      return;
+    }
+    _saveProgress();
+    final source = _currentSource;
+    final path = source.streamUrl.isNotEmpty
+        ? source.streamUrl
+        : source.downloadUrl;
+    if (path.isNotEmpty) {
+      PlayerService.instance.adoptMpvPlayback(
+        path: path,
+        title: widget.movie.title,
+        thumbnailUrl: widget.movie.posterUrl.isNotEmpty
+            ? widget.movie.posterUrl
+            : widget.movie.backdropUrl,
+        author: widget.movie.providerName,
+        position: _mpv.position > 0 ? _mpv.position : _currentSeconds,
+        duration: _mpv.duration,
+      );
+    }
+    if (mounted) Navigator.of(context).pop();
   }
 
   Future<void> _exitPlayer() async {
@@ -966,19 +1140,14 @@ class _MpvPlayerScreenState extends State<MpvPlayerScreen>
       canPop: false,
       onPopInvokedWithResult: (didPop, _) {
         if (didPop) return;
-        if (_mini) {
-          _exitPlayer();
-        } else {
-          _setMini(true);
-        }
+        unawaited(_minimizeToPopup());
       },
       child: Scaffold(
         backgroundColor: p.background,
         body: Stack(
           children: [
-            if (_mini) Positioned.fill(child: Container(color: p.background)),
             _buildVideoLayer(size),
-            if (!_mini)
+            if (!_mini && _videoErrorMessage == null)
               Positioned.fill(
                 child: GestureDetector(
                   behavior: HitTestBehavior.translucent,
@@ -1112,15 +1281,15 @@ class _MpvPlayerScreenState extends State<MpvPlayerScreen>
                   ),
                 ),
               ),
-            if (!_mini && _showControls) ...[
+            if (!_mini && (_showControls || _videoErrorMessage != null))
               Positioned(left: 0, right: 0, top: 0, child: _buildTopBar()),
+            if (!_mini && _showControls && _videoErrorMessage == null)
               Positioned(
                 left: 0,
                 right: 0,
                 bottom: 0,
                 child: _buildBottomBar(),
               ),
-            ],
             if (_isLocked && !_mini)
               Positioned(
                 left: 20,
@@ -1187,7 +1356,15 @@ class _MpvPlayerScreenState extends State<MpvPlayerScreen>
                 child: Stack(
                   fit: StackFit.expand,
                   children: [
-                    MpvVideoView(controller: _mpv),
+                    LayoutBuilder(
+                      builder: (context, constraints) {
+                        final size = constraints.biggest;
+                        final aspect = !_mini && _fillMode && size.height > 0
+                            ? size.width / size.height
+                            : null;
+                        return MpvVideoView(controller: _mpv, aspect: aspect);
+                      },
+                    ),
                     if (!_mini) _buildVideoOverlay(),
                   ],
                 ),
@@ -1241,6 +1418,17 @@ class _MpvPlayerScreenState extends State<MpvPlayerScreen>
                       label: const Text('Choose server'),
                       style: OutlinedButton.styleFrom(
                         foregroundColor: p.onVideoScrim,
+                      ),
+                    ),
+                    OutlinedButton.icon(
+                      onPressed: () => Navigator.of(context).pop(),
+                      icon: const Icon(Icons.arrow_back_rounded, size: 16),
+                      label: const Text('Go back'),
+                      style: OutlinedButton.styleFrom(
+                        foregroundColor: p.onVideoScrim,
+                        side: BorderSide(
+                          color: p.onVideoScrim.withValues(alpha: 0.3),
+                        ),
                       ),
                     ),
                   ],
@@ -1465,7 +1653,7 @@ class _MpvPlayerScreenState extends State<MpvPlayerScreen>
         child: Row(
           children: [
             IconButton(
-              onPressed: () => _setMini(true),
+              onPressed: _minimizeToPopup,
               icon: Icon(
                 Icons.arrow_back_rounded,
                 color: p.onVideoScrim,
@@ -1655,8 +1843,14 @@ class _MpvPlayerScreenState extends State<MpvPlayerScreen>
                 children: [
                   TextButton.icon(
                     onPressed: () {
-                      setState(() => _zoom = 1.0);
+                      setState(() {
+                        _zoom = 1.0;
+                        _fillMode = false;
+                      });
                       unawaited(_mpv.setZoom(1.0));
+                      // Restore the video's own aspect instead of reapplying
+                      // the surface ratio like the old "Fit" did.
+                      unawaited(_mpv.setAspect(null));
                     },
                     icon: Icon(
                       Icons.crop_free_rounded,
@@ -1665,6 +1859,33 @@ class _MpvPlayerScreenState extends State<MpvPlayerScreen>
                     ),
                     label: Text(
                       'Fit',
+                      style: TextStyle(
+                        color: p.onVideoScrim,
+                        fontSize: 12,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 2),
+                  TextButton.icon(
+                    onPressed: () {
+                      setState(() {
+                        _zoom = 1.0;
+                        _fillMode = true;
+                      });
+                      unawaited(_mpv.setZoom(1.0));
+                      unawaited(_mpv.setAspect(
+                        MediaQuery.sizeOf(context).width /
+                            MediaQuery.sizeOf(context).height,
+                      ));
+                    },
+                    icon: Icon(
+                      Icons.fit_screen_rounded,
+                      color: p.onVideoScrim,
+                      size: 19,
+                    ),
+                    label: Text(
+                      'Fill',
                       style: TextStyle(
                         color: p.onVideoScrim,
                         fontSize: 12,
@@ -2468,25 +2689,46 @@ class _MpvPlayerScreenState extends State<MpvPlayerScreen>
   }
 
   void _showServerPicker() {
+    final availableSources = <MovieSource>[
+      if (widget.isLiveTv) ...[
+        widget.initialSource,
+        ...widget.liveSources,
+      ],
+      ...widget.movie.sources,
+    ];
+    final uniqueSources = <String, MovieSource>{};
+    for (final s in availableSources) {
+      final url = s.streamUrl.isNotEmpty ? s.streamUrl : s.downloadUrl;
+      if (url.trim().isNotEmpty) {
+        final key = StreamFallbackService.sourceKey(s);
+        uniqueSources.putIfAbsent(key.isNotEmpty ? key : url.trim(), () => s);
+      }
+    }
     final reports = _lastProviderReports.isNotEmpty
         ? _lastProviderReports
-        : widget.movie.sources
-              .map(
-                (s) => ProviderStreamReport(
-                  source: s,
-                  reachable: true,
-                  validStream: false,
-                  latencyMs: 0,
-                  statusText: 'Untested',
+        : uniqueSources.values
+            .map(
+              (s) => ProviderStreamReport(
+                source: s,
+                reachable: !_failedSourceKeys.contains(
+                  StreamFallbackService.sourceKey(s),
                 ),
-              )
-              .toList();
+                validStream: false,
+                latencyMs: 0,
+                statusText: _failedSourceKeys.contains(
+                  StreamFallbackService.sourceKey(s),
+                )
+                    ? 'Failed'
+                    : 'Untested',
+              ),
+            )
+            .toList();
     final p = context.palette;
     showModalBottomSheet(
       context: context,
       backgroundColor: p.surface,
       isScrollControlled: true,
-      shape: RoundedRectangleBorder(
+      shape: const RoundedRectangleBorder(
         borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
       ),
       builder: (ctx) => SafeArea(
@@ -2519,7 +2761,13 @@ class _MpvPlayerScreenState extends State<MpvPlayerScreen>
                       icon: Icon(Icons.refresh_rounded, color: p.info),
                       onPressed: () {
                         Navigator.pop(ctx);
-                        unawaited(_autoAnalyzeAndConnect(resetFailures: true));
+                        if (widget.isLiveTv) {
+                          unawaited(_connectLiveTv(resetFailures: true));
+                        } else {
+                          unawaited(
+                            _autoAnalyzeAndConnect(resetFailures: true),
+                          );
+                        }
                       },
                     ),
                   ],
@@ -2620,6 +2868,7 @@ class _MpvPlayerScreenState extends State<MpvPlayerScreen>
                           setState(() {
                             _currentSource = source;
                             _currentQuality = source.resolution;
+                            _videoErrorMessage = null;
                           });
                           Navigator.pop(ctx);
                           unawaited(_loadCurrentSource());

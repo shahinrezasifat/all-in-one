@@ -81,7 +81,18 @@ class MpvPlayerView(context: Context) :
         // a black frame between files.
         MPVLib.setPropertyBoolean("keep-open", true)
 
-        MPVLib.setOptionString("tls-verify", "yes")
+        // Disable native ytdl hook (avoids "ytdl_hook:error Subprocess failed: init")
+        MPVLib.setOptionString("ytdl", "no")
+
+        // Disable strict TLS check so IPTV streams with self-signed/expired SSL play seamlessly
+        MPVLib.setOptionString("tls-verify", "no")
+
+        // Live stream buffer & automatic reconnect options for IPTV / HLS
+        MPVLib.setOptionString("demuxer-readahead-secs", "10")
+        MPVLib.setOptionString("stream-buffer-size", "512KiB")
+        MPVLib.setOptionString("stream-lavf-o", "reconnect=1,reconnect_at_eof=1,reconnect_streamed=1,reconnect_delay_max=5")
+        MPVLib.setOptionString("demuxer-lavf-o", "reconnect=1,reconnect_at_eof=1,reconnect_streamed=1,reconnect_delay_max=5")
+
         if (cert.exists()) MPVLib.setOptionString("tls-ca-file", cert.absolutePath)
 
         // Subtitles: mpv handles them natively, no external renderer needed.

@@ -23,7 +23,6 @@ import java.io.File
  * changes are streamed back over an EventChannel.
  */
 object MpvBridge {
-    private var appResources: android.content.res.Resources? = null
     private const val METHOD_CHANNEL = "snaptube_pure/mpv"
     private const val EVENT_CHANNEL = "snaptube_pure/mpv_events"
     const val VIEW_TYPE = "snaptube_pure/mpv_view"
@@ -33,7 +32,9 @@ object MpvBridge {
             "Chrome/120.0.0.0 Mobile Safari/537.36"
 
     private val mainHandler = Handler(Looper.getMainLooper())
-    private var eventSink: EventChannel.EventSink? = null
+    // Several controllers listen at once (popup player + full screen player).
+    // One shared sink made the newer listener steal all events from the older.
+    private val eventSinks = mutableMapOf<String, EventChannel.EventSink>()
     private var activeView: MpvPlayerView? = null
     private var observerAdded = false
     private var registered = false
@@ -67,7 +68,6 @@ object MpvBridge {
     fun register(flutterEngine: FlutterEngine, context: Context) {
         if (registered) return
         registered = true
-        appResources = context.applicationContext.resources
         val messenger = flutterEngine.dartExecutor.binaryMessenger
         MethodChannel(messenger, METHOD_CHANNEL).setMethodCallHandler { call, result ->
             try {
@@ -79,11 +79,12 @@ object MpvBridge {
         EventChannel(messenger, EVENT_CHANNEL).setStreamHandler(
             object : EventChannel.StreamHandler {
                 override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
-                    eventSink = events
+                    val id = arguments as? String ?: "default"
+                    if (events != null) eventSinks[id] = events
                 }
 
                 override fun onCancel(arguments: Any?) {
-                    eventSink = null
+                    eventSinks.remove(arguments as? String ?: "default")
                 }
             },
         )
@@ -96,15 +97,13 @@ object MpvBridge {
         )
     }
 
-    private fun applyScreenAspect() {
-        val res = appResources ?: return
-        val w = res.displayMetrics.widthPixels
-        val h = res.displayMetrics.heightPixels
-        if (h <= 0 || w <= 0) return
-        MPVLib.setOptionString(
-            "video-aspect-override",
-            String.format(java.util.Locale.US, "%.4f", w.toDouble() / h),
-        )
+    private fun applyAspect(ratio: Double?) {
+        val option = if (ratio != null && ratio > 0 && ratio.isFinite()) {
+            String.format(java.util.Locale.US, "%.4f", ratio)
+        } else {
+            "no"
+        }
+        MPVLib.setOptionString("video-aspect-override", option)
     }
 
     private fun emit(name: String, value: Any?) {
@@ -117,12 +116,15 @@ object MpvBridge {
     }
 
     private fun send(event: Map<String, Any?>) {
-        val sink = eventSink ?: return
+        if (eventSinks.isEmpty()) return
+        val sinks = eventSinks.values.toList()
         mainHandler.post {
-            try {
-                sink.success(event)
-            } catch (_: Exception) {
-                // The Dart listener was torn down while the event was in flight.
+            for (sink in sinks) {
+                try {
+                    sink.success(event)
+                } catch (_: Exception) {
+                    // A Dart listener may be gone while the event was in flight.
+                }
             }
         }
     }
@@ -162,11 +164,12 @@ object MpvBridge {
                         MPVLib.setOptionString(option, color)
                     }
                 }
-            // Default to a screen-filling aspect so no letterbox is visible.
-            val fill = params?.get("fill") as? Boolean == true
-            if (fill) {
-                applyScreenAspect()
-            }
+            // Always set the override explicitly. A previous full-screen view
+            // may have left a fill ratio on this singleton mpv instance; if a
+            // popup opens without an aspect param we must reset it to "no"
+            // instead of inheriting that ratio and rendering a black box.
+            val aspect = (params?.get("aspect") as? Number)?.toDouble()
+            applyAspect(aspect)
             activeView = view
             if (!observerAdded) {
                 MPVLib.addObserver(observer)
@@ -211,22 +214,40 @@ object MpvBridge {
                     result.error("bad_args", "path is required", null)
                     return
                 }
-                val headers = call.argument<Map<String, String>>("headers").orEmpty()
+                val rawHeaders = call.argument<Map<*, *>>("headers")
+                val headers = mutableMapOf<String, String>()
+                rawHeaders?.entries?.forEach { entry ->
+                    val k = entry.key
+                    val v = entry.value
+                    if (k != null && v != null) {
+                        headers[k.toString()] = v.toString()
+                    }
+                }
                 val position = call.argument<Number>("position")?.toDouble() ?: 0.0
                 val isLive = call.argument<Boolean>("isLive") == true
 
                 val fields = headers
                     .filterKeys { it.isNotBlank() }
                     .map { "${it.key}: ${it.value}" }
-                    .joinToString(",")
-                MPVLib.setOptionString("http-header-fields", fields)
+                    .joinToString("\r\n")
+                if (fields.isNotEmpty()) {
+                    MPVLib.setOptionString("http-header-fields", fields)
+                }
                 val ua = headers["User-Agent"] ?: headers["user-agent"] ?: DEFAULT_UA
+                MPVLib.setOptionString("user-agent", ua)
                 MPVLib.setOptionString("http-user-agent", ua)
+
+                val ref = headers["Referer"] ?: headers["referer"] ?: headers["Origin"] ?: headers["origin"]
+                if (!ref.isNullOrEmpty()) {
+                    MPVLib.setOptionString("referrer", ref)
+                    MPVLib.setOptionString("http-referrer", ref)
+                }
 
                 if (isLive) {
                     MPVLib.setOptionString("cache", "yes")
                     MPVLib.setOptionString("cache-secs", "10")
                     MPVLib.setOptionString("start", "0")
+                    MPVLib.setOptionString("demuxer-lavf-o", "reconnect=1,reconnect_at_eof=1,reconnect_streamed=1,reconnect_delay_max=5")
                 } else {
                     MPVLib.setOptionString("cache", "auto")
                     MPVLib.setOptionString("start", if (position > 0) position.toString() else "0")
@@ -316,14 +337,17 @@ object MpvBridge {
             }
 
             "setZoom" -> {
-                // Fill the surface edge-to-edge (no letterbox), then apply the
-                // user's pinch/slider zoom on top of that baseline.
-                applyScreenAspect()
                 val zoom = call.argument<Number>("zoom")?.toDouble() ?: 1.0
                 MPVLib.setPropertyDouble(
                     "video-zoom",
                     Math.log(zoom.coerceIn(1.0, 3.0)) / Math.log(2.0),
                 )
+                result.success(true)
+            }
+
+            "setAspect" -> {
+                val ratio = call.argument<Number>("ratio")?.toDouble()
+                applyAspect(ratio)
                 result.success(true)
             }
 

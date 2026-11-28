@@ -119,10 +119,14 @@ class MpvController extends ChangeNotifier {
   DateTime _lastNotify = DateTime.fromMillisecondsSinceEpoch(0);
   bool _notifyScheduled = false;
   bool _disposed = false;
+  static int _listenerCounter = 0;
+  final String _listenerId = 'mpv_listener_${_listenerCounter++}';
 
   MpvController() {
     if (supported) {
-      _events = _event.receiveBroadcastStream().listen(
+      // A unique id lets the native bridge broadcast mpv events to every
+      // controller (popup player and full screen player) at the same time.
+      _events = _event.receiveBroadcastStream(_listenerId).listen(
         _onEvent,
         onError: (Object error) {
           _error = error.toString();
@@ -353,6 +357,11 @@ class MpvController extends ChangeNotifier {
   Future<void> setZoom(double zoom) =>
       _call('setZoom', {'zoom': zoom.clamp(1.0, 3.0)});
 
+  /// Sets the aspect override from the *actual* platform-view size. Passing
+  /// null restores the video's native aspect (Fit).
+  Future<void> setAspect(double? ratio) =>
+      _call('setAspect', {'ratio': ratio});
+
   Future<void> screenshot() => _call('screenshot');
 
   /// Cancels the throttled rebuild timer. Useful when the owning service is
@@ -363,7 +372,7 @@ class MpvController extends ChangeNotifier {
     _notifyScheduled = false;
   }
 
-  Future<void> _call(String method, [Map<String, Object>? args]) async {
+  Future<void> _call(String method, [Map<String, Object?>? args]) async {
     if (!supported || !_ready) return;
     try {
       await _method.invokeMethod<bool>(method, args);

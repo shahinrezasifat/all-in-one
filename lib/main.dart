@@ -43,8 +43,11 @@ void main() {
     debugPrint('Fatal Flutter error: ${details.exceptionAsString()}');
   };
   PlatformDispatcher.instance.onError = (error, stack) {
-    debugPrint('Fatal async error: $error\n$stack');
-    return false;
+    debugPrint('Async error (kept app alive): $error\n$stack');
+    // Returning false lets the engine terminate the process for any stray
+    // async error. A transient plugin/provider exception must not close the
+    // app while the user is watching a live stream.
+    return true;
   };
   if (!kIsWeb && Platform.isAndroid) {
     // Keep the status bar, hide the bottom system navigation/gesture bar. The

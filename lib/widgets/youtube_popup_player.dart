@@ -1389,7 +1389,10 @@ class _YouTubePopupPlayerState extends State<YouTubePopupPlayer> {
                 // can still be black for a moment after a load or when the
                 // platform view was recreated. Keep the poster visible until
                 // libmpv reports real playback state (non-zero duration).
-                if (player.isEngineActive && player.totalSeconds > 0)
+                // `totalSeconds` is set from metadata before libmpv has any
+                // frame, so it cannot tell us the surface is ready. width/height
+                // are reported by mpv only after a real video frame is decoded.
+                if (player.isEngineActive && player.mpv.width > 0)
                   _buildVideoPlayerWithAspect(player)
                 else
                   SmartNetworkImage(
@@ -2056,6 +2059,63 @@ class _YouTubePopupPlayerState extends State<YouTubePopupPlayer> {
       0.0,
       1.0,
     );
+
+    // Video continues as a floating box only. The full-width bar with title,
+    // progress and controls belongs to audio playback alone.
+    if (!player.isAudioView) {
+      return Positioned(
+        right: 12,
+        bottom: widget.miniPlayerBottom,
+        child: Dismissible(
+          key: ValueKey('video_${player.title}'),
+          direction: DismissDirection.horizontal,
+          onDismissed: (_) => player.close(),
+          child: GestureDetector(
+            onTap: player.expand,
+            child: ClipRRect(
+              borderRadius: BorderRadius.circular(14),
+              child: Container(
+                width: 168,
+                height: 96,
+                color: context.palette.videoScrim,
+                child: Stack(
+                  fit: StackFit.expand,
+                  children: [
+                    SmartNetworkImage(
+                      url: player.thumbnailUrl,
+                      fit: BoxFit.cover,
+                      placeholderColor: context.palette.background,
+                      placeholderIcon: Icons.play_arrow_rounded,
+                      accentColor: context.palette.primary,
+                    ),
+                    if (player.mpv.width > 0)
+                      MpvVideoView(controller: player.mpv),
+                    Positioned(
+                      top: 4,
+                      right: 4,
+                      child: SizedBox(
+                        width: 26,
+                        height: 26,
+                        child: FittedBox(
+                          child: IconButton(
+                            icon: Icon(
+                              Icons.close_rounded,
+                              color: context.palette.onVideoScrim,
+                              size: 18,
+                            ),
+                            onPressed: player.close,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+    }
 
     return Positioned(
       left: 12,

@@ -92,15 +92,49 @@ class StreamFallbackService {
       final uri = Uri.parse(url);
       if ((uri.scheme == 'http' || uri.scheme == 'https') &&
           uri.host.isNotEmpty) {
-        final origin =
-            '${uri.scheme}://${uri.host}${uri.hasPort ? ':${uri.port}' : ''}';
-        headers['Referer'] = '$origin/';
-        // Several IPTV/Xtream CDNs require Origin in addition to Referer.
-        headers['Origin'] = origin;
+        final host = uri.host.toLowerCase();
+        if (host.contains('jagobd')) {
+          headers['Referer'] = 'https://jagobd.com/';
+          headers['Origin'] = 'https://jagobd.com';
+        } else {
+          final cleanHost = host.startsWith('tempx.') ? host.substring(6) : host;
+          final origin = '${uri.scheme}://$cleanHost';
+          headers['Referer'] = '$origin/';
+          headers['Origin'] = origin;
+        }
         headers['Accept'] = '*/*';
       }
     } catch (_) {}
     return headers;
+  }
+
+  /// Quick reachability check for live-stream URLs before handing them to
+  /// mpv. Dead IPTV links are very common; probing avoids repeatedly starting
+  /// and tearing down the native player for a URL that only returns 400/404.
+  static Future<bool> probeLiveStream(
+    String url, {
+    Map<String, String> headers = const {},
+  }) async {
+    final uri = Uri.tryParse(url.trim());
+    if (uri == null ||
+        !const {'http', 'https'}.contains(uri.scheme) ||
+        uri.host.isEmpty) {
+      return false;
+    }
+    final client = http.Client();
+    try {
+      final request = http.Request('GET', uri)
+        ..headers.addAll(headers)
+        ..headers['Range'] = 'bytes=0-16383';
+      final response = await client.send(request).timeout(
+        const Duration(seconds: 6),
+      );
+      return response.statusCode >= 200 && response.statusCode < 300;
+    } catch (_) {
+      return false;
+    } finally {
+      client.close();
+    }
   }
 
   static String sourceKey(MovieSource s) =>

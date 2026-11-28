@@ -536,6 +536,34 @@ class PlayerService extends ChangeNotifier {
     return null;
   }
 
+  /// Hands an already-playing libmpv stream over from the full-screen cinema
+  /// route to the global popup player. The native mpv instance is shared, so
+  /// no reload is needed — only this service's UI state is adopted.
+  void adoptMpvPlayback({
+    required String path,
+    required String title,
+    String thumbnailUrl = '',
+    String author = '',
+    double position = 0,
+    double duration = 0,
+  }) {
+    _title = title;
+    _author = author;
+    _thumbnailUrl = thumbnailUrl;
+    _originalMediaUrl = path;
+    _filePath = path;
+    _isAudio = false;
+    _isAudioOnly = false;
+    _currentSeconds = position;
+    _totalSeconds = duration > 0 ? duration : 210;
+    _engineActive = true;
+    _isPlaying = true;
+    _viewState = PlayerViewState.minimized;
+    _lastNotifiedSecond = -1;
+    _playbackTimer?.cancel();
+    notifyListeners();
+  }
+
   void minimize() {
     _viewState = PlayerViewState.minimized;
     notifyListeners();
