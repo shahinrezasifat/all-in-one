@@ -1,7 +1,9 @@
 import 'dart:io';
+
 import 'package:flutter/foundation.dart';
 import 'package:permission_handler/permission_handler.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+
 import 'download_manager.dart';
 
 class PermissionService {
@@ -9,6 +11,8 @@ class PermissionService {
   static final PermissionService instance = PermissionService._();
 
   static const String _keyStartupPrompted = 'permissions_startup_prompted_v1';
+  static const String _keyStartupSetupComplete =
+      'permissions_startup_setup_complete_v1';
 
   /// Returns true if either standard storage, media, or all files access is granted.
   Future<bool> hasStoragePermission() async {
@@ -21,11 +25,15 @@ class PermissionService {
       final storageStatus = await Permission.storage.status;
       if (storageStatus.isGranted) return true;
 
-      final videoStatus = await Permission.videos.status;
-      final audioStatus = await Permission.audio.status;
-      if (videoStatus.isGranted && audioStatus.isGranted) return true;
-
-      return false;
+      final mediaStatuses = await [
+        Permission.videos.status,
+        Permission.audio.status,
+        Permission.photos.status,
+      ].wait;
+      // Android 13+ grants media access by category. Match the request flow:
+      // any granted media category means the app has the media permission it
+      // asked for; requiring both video AND audio caused a false denial loop.
+      return mediaStatuses.any((status) => status.isGranted);
     } catch (e) {
       debugPrint('Error checking storage permission: $e');
       return false;
@@ -89,7 +97,8 @@ class PermissionService {
         Permission.photos,
       ].request();
 
-      bool storageGranted = (statuses[Permission.storage]?.isGranted == true) ||
+      bool storageGranted =
+          (statuses[Permission.storage]?.isGranted == true) ||
           ((statuses[Permission.videos]?.isGranted == true) &&
               (statuses[Permission.audio]?.isGranted == true)) ||
           (statuses[Permission.videos]?.isGranted == true) ||
@@ -160,19 +169,18 @@ class PermissionService {
         Permission.photos,
       ].request();
 
-      final storageGranted = (statuses[Permission.storage]?.isGranted == true) ||
+      final storageGranted =
+          (statuses[Permission.storage]?.isGranted == true) ||
           ((statuses[Permission.videos]?.isGranted == true) &&
               (statuses[Permission.audio]?.isGranted == true));
 
-      final notificationGranted = statuses[Permission.notification]?.isGranted == true;
+      final notificationGranted =
+          statuses[Permission.notification]?.isGranted == true;
 
       // 2. If storage granted or available, try upgrading to public download folder
       await DownloadManager.instance.upgradeToPublicStorage();
 
-      return {
-        'storage': storageGranted,
-        'notification': notificationGranted,
-      };
+      return {'storage': storageGranted, 'notification': notificationGranted};
     } catch (e) {
       debugPrint('Error requesting permissions: $e');
       return {'storage': false, 'notification': false};
@@ -191,7 +199,8 @@ class PermissionService {
         Permission.photos,
       ].request();
 
-      final granted = (statuses[Permission.storage]?.isGranted == true) ||
+      final granted =
+          (statuses[Permission.storage]?.isGranted == true) ||
           ((statuses[Permission.videos]?.isGranted == true) &&
               (statuses[Permission.audio]?.isGranted == true));
 
@@ -237,6 +246,24 @@ class PermissionService {
   /// Open application settings if permission is permanently denied.
   Future<bool> openSettings() async {
     return await openAppSettings();
+  }
+
+  /// True after the mandatory storage/media permission was granted once.
+  /// SharedPreferences is cleared by Android when the app is uninstalled.
+  Future<bool> hasCompletedStartupPermissionSetup() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      return prefs.getBool(_keyStartupSetupComplete) ?? false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<void> markStartupPermissionSetupComplete() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setBool(_keyStartupSetupComplete, true);
+    } catch (_) {}
   }
 
   /// Checks if the startup permission prompt should be shown.

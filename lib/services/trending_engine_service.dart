@@ -310,8 +310,20 @@ class TrendingEngineService extends ChangeNotifier with WidgetsBindingObserver {
         addAll(SearchService.instance.getTrendingFeed(category));
       }
 
-      final fresh = found.where((v) => !_seen.contains(v.id)).toList()
+      final unseen = found.where((v) => !_seen.contains(v.id)).toList();
+      final fresh = <VideoItem>[]
+        ..addAll(unseen)
         ..shuffle(_random);
+      // When the network cannot supply new titles, recycle already-seen ones
+      // instead of leaving the feed permanently empty ("You're caught up").
+      if (fresh.length < 8) {
+        final recycle = found.where((v) => _seen.contains(v.id)).toList()
+          ..shuffle(_random);
+        for (final item in recycle) {
+          if (fresh.length >= 8) break;
+          if (!fresh.any((v) => v.id == item.id)) fresh.add(item);
+        }
+      }
       _cache[category] = fresh.take(_cachePerCategory).toList();
       _lastRefresh = DateTime.now().millisecondsSinceEpoch;
       await _save();
@@ -333,6 +345,24 @@ class TrendingEngineService extends ChangeNotifier with WidgetsBindingObserver {
     if (forceRefresh || fresh.length < count) {
       await refreshCache(category: category);
       fresh = _freshFor(category);
+    }
+    if (fresh.isEmpty) {
+      // Everything in the cache was already delivered and the network did not
+      // return anything new. Recycle the cached pool so the feed still works.
+      final cached = _cache[category] ?? const <VideoItem>[];
+      if (cached.isNotEmpty) {
+        _seen.removeAll(cached.map((v) => v.id));
+        fresh = _freshFor(category);
+      }
+    }
+    if (fresh.isEmpty) {
+      // Last resort: the curated pool is always available offline.
+      final curated = SearchService.instance.getTrendingFeed(category);
+      if (curated.isNotEmpty) {
+        _seen.removeAll(curated.map((v) => v.id));
+        _cache[category] = curated.take(_cachePerCategory).toList();
+        fresh = _freshFor(category);
+      }
     }
     if (fresh.isEmpty) return const [];
 

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 import 'dart:ui';
 
@@ -76,6 +77,7 @@ class _MpvPlayerScreenState extends State<MpvPlayerScreen>
   bool _fillMode = true;
   double _zoom = 1.0;
   double _zoomStart = 1.0;
+  DateTime? _seekingUntil;
   bool _completionPromptShown = false;
   double _currentSeconds = 0.0;
   double _totalSeconds = 7200.0;
@@ -187,7 +189,11 @@ class _MpvPlayerScreenState extends State<MpvPlayerScreen>
       WidgetsBinding.instance.addPostFrameCallback((_) => _failForward());
     }
     if (_mpv.isCompleted) _maybePromptCompletion();
-    if (_mpv.position > 0 && (_mpv.position - _currentSeconds).abs() >= 0.5) {
+    final seeking =
+        _seekingUntil != null && DateTime.now().isBefore(_seekingUntil!);
+    if (!seeking &&
+        _mpv.position > 0 &&
+        (_mpv.position - _currentSeconds).abs() >= 0.5) {
       _currentSeconds = _mpv.position;
       if (_currentSeconds.toInt() % 5 == 0) _saveProgress();
     }
@@ -305,7 +311,10 @@ class _MpvPlayerScreenState extends State<MpvPlayerScreen>
     _failoverWatchdog?.cancel();
     _failoverWatchdog = Timer(const Duration(seconds: 18), () {
       if (!mounted || request != _sourceRequest) return;
-      if (_mpv.duration <= 0 && _mpv.error == null) {
+      if (_mpv.width <= 0 &&
+          _mpv.position <= 0 &&
+          _mpv.duration <= 0 &&
+          _mpv.error == null) {
         _lastFailedSourceKey = StreamFallbackService.sourceKey(active);
         _failForward();
       }
@@ -325,6 +334,78 @@ class _MpvPlayerScreenState extends State<MpvPlayerScreen>
         .toString();
     return alternate == url.trim() ? [url.trim()] : [url.trim(), alternate];
   }
+
+  /// Some catalogues wrap the original live URL in a base64url JSON token
+  /// served through a Cloudflare Worker. When that relay is rate limited,
+  /// try the embedded URL (and an optional nested proxy target) directly.
+  List<MovieSource> _relayFallbacks(MovieSource source) {
+    final url = source.streamUrl.isNotEmpty
+        ? source.streamUrl
+        : source.downloadUrl;
+    final uri = Uri.tryParse(url);
+    if (uri == null || uri.host.isEmpty || uri.pathSegments.length < 2) {
+      return const [];
+    }
+    final path = uri.pathSegments;
+    final workerRelay = uri.host.toLowerCase().endsWith('.workers.dev') &&
+        path.first == 'hls';
+    if (!workerRelay) return const [];
+
+    try {
+      final encoded = path[1].replaceFirst(RegExp(r'\.[^.]+$'), '');
+      final payload = jsonDecode(utf8.decode(base64Url.decode(
+        base64Url.normalize(encoded),
+      )));
+      if (payload is! Map<String, dynamic> || payload['u'] is! String) {
+        return const [];
+      }
+      final parsedUpstream = Uri.tryParse((payload['u'] as String).trim());
+      if (!_isHttpUri(parsedUpstream)) return const [];
+      var current = parsedUpstream!;
+
+      final urls = <String>[];
+      void addHttp(String value) {
+        final candidate = Uri.tryParse(value.trim());
+        if (_isHttpUri(candidate) && !urls.contains(candidate.toString())) {
+          urls.add(candidate.toString());
+        }
+      }
+
+      // Keep the provider's proxy first; its wrapped target is another
+      // possible route if that proxy is unavailable.
+      addHttp(current.toString());
+      for (var depth = 0; depth < 2; depth++) {
+        if (current.host.toLowerCase() != 'cinearena.fun' ||
+            !current.path.endsWith('/proxy/universal.php')) {
+          break;
+        }
+        final nested = current.queryParameters['url'];
+        if (nested == null || nested.isEmpty) break;
+        final next = Uri.tryParse(nested.trim());
+        if (!_isHttpUri(next)) break;
+        current = next!;
+        addHttp(current.toString());
+      }
+
+      return urls
+          .map((candidate) => source.copyWith(
+                streamUrl: candidate,
+                downloadUrl: candidate,
+                // Never forward headers intended for the Worker to another host.
+                headers: const {},
+              ))
+          .toList();
+    } on FormatException {
+      return const [];
+    } on ArgumentError {
+      return const [];
+    }
+  }
+
+  bool _isHttpUri(Uri? uri) =>
+      uri != null &&
+      uri.host.isNotEmpty &&
+      (uri.scheme == 'http' || uri.scheme == 'https');
 
   /// Probes a live URL cheaply before handing it to libmpv, trying both
   /// http/https variants and a header-light request when needed. Returns a
@@ -371,11 +452,15 @@ class _MpvPlayerScreenState extends State<MpvPlayerScreen>
           .timeout(const Duration(seconds: 8));
     } catch (_) {}
 
-    final candidates = <MovieSource>[
+    final candidates = <MovieSource>[];
+    for (final source in <MovieSource>[
       ...extensionSources,
       widget.initialSource,
       ...widget.liveSources,
-    ];
+    ]) {
+      candidates.addAll(_relayFallbacks(source));
+      candidates.add(source);
+    }
     final unique = <String, MovieSource>{};
     for (final s in candidates) {
       final url = s.streamUrl.isNotEmpty ? s.streamUrl : s.downloadUrl;
@@ -420,13 +505,10 @@ class _MpvPlayerScreenState extends State<MpvPlayerScreen>
           _analyzingStatus =
               'Trying ${source.serverName.isEmpty ? 'channel stream' : source.serverName}…';
         });
-        final candidate = await _probeLiveSource(source);
-        if (!mounted) return;
-        if (candidate == null) {
-          _failedSourceKeys.add(StreamFallbackService.sourceKey(source));
-          continue;
-        }
-        final loaded = await _loadCurrentSource(source: candidate, position: 0);
+        // Feed the URL straight to mpv. A preflight probe here used to reject
+        // streams that only mpv (with its headers/TLS stack) can open. The
+        // separate channel-analysis action handles probing for LIVE badges.
+        final loaded = await _loadCurrentSource(source: source, position: 0);
         if (!mounted) return;
         if (!loaded) {
           _failedSourceKeys.add(StreamFallbackService.sourceKey(source));
@@ -435,25 +517,22 @@ class _MpvPlayerScreenState extends State<MpvPlayerScreen>
         // Wait for a real result instead of firing `loadfile replace` at the
         // next server every 600ms. Overlapping HLS loads were destabilising
         // libmpv and could tear down the player (and the app) mid-load.
-        var settled = false;
-        for (var tick = 0; tick < 25; tick++) {
+        for (var tick = 0; tick < 30; tick++) {
           await Future<void>.delayed(const Duration(milliseconds: 200));
           if (!mounted) return;
-          final isPlayingOrLoaded = _mpv.duration > 0 ||
+          final hasFrame = _mpv.width > 0 ||
               _mpv.position > 0 ||
-              _mpv.width > 0 ||
-              (_mpv.isPlaying && !_mpv.isBuffering);
-          if (_mpv.error != null || isPlayingOrLoaded) {
-            settled = true;
+              _mpv.duration > 0;
+          if (_mpv.error != null || hasFrame) {
             break;
           }
         }
+        // HLS key/segment failures often only produce warnings in mpv, never
+        // an error property. Require a real decoded frame before declaring a
+        // channel connected — otherwise a dead stream (404 key) is treated as
+        // success and the failover loop never tries the next server.
         final isConnected = _mpv.error == null &&
-            (_mpv.duration > 0 ||
-                _mpv.position > 0 ||
-                _mpv.width > 0 ||
-                _mpv.isPlaying ||
-                !settled);
+            (_mpv.width > 0 || _mpv.position > 0 || _mpv.duration > 0);
         if (isConnected) {
           _lastProviderReports = unique.values
               .map(
@@ -942,6 +1021,9 @@ class _MpvPlayerScreenState extends State<MpvPlayerScreen>
       0.0,
       _totalSeconds > 0 ? _totalSeconds : seconds,
     );
+    // mpv can report a stale time-pos=0 while it is seeking a long/HLS file.
+    // Ignoring those events keeps the slider where the user dragged it.
+    _seekingUntil = DateTime.now().add(const Duration(milliseconds: 900));
     setState(() => _currentSeconds = target);
     unawaited(_mpv.seek(target));
     _saveProgress();

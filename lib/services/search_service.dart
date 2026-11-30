@@ -147,87 +147,93 @@ class SearchService {
     final videoId =
         parsedId ?? (current.id.trim().isNotEmpty ? current.id.trim() : null);
 
-    // 1) YouTube's real "Up next" panel via InnerTube — same reliable POST path
-    //    the rest of the app uses, so it works where youtube_explode is blocked.
+    // Run the independent sources in parallel with a hard 4s cap each. The
+    // old sequential chain could take 20-30s before showing anything, which
+    // left the Up next panel hanging on a progress bar for far too long.
+    const cap = Duration(seconds: 4);
+    final futures = <Future<List<VideoItem>>>[];
     if (videoId != null) {
-      try {
-        addAll(await _relatedViaInnerTube(videoId));
-      } catch (_) {}
+      futures.add(
+        _relatedViaInnerTube(videoId).timeout(cap, onTimeout: () => []),
+      );
+    }
+    if (parsedId != null) {
+      futures.add(
+        _relatedViaYoutubeExplode(current, parsedId).timeout(
+          cap,
+          onTimeout: () => [],
+        ),
+      );
+    }
+    final query = [
+      current.title,
+      current.author,
+    ].where((part) => part.trim().isNotEmpty).join(' ');
+    if (query.isNotEmpty) {
+      futures.add(
+        searchVideos(query).timeout(cap, onTimeout: () => []),
+      );
     }
 
-    // 2) youtube_explode as a second independent source.
-    if (results.length < 8 && parsedId != null) {
-      final youtube = YoutubeExplode();
-      try {
-        Iterable<Video>? related;
-        try {
-          final video = await youtube.videos
-              .get(parsedId)
-              .timeout(const Duration(seconds: 6));
-          related = await youtube.videos
-              .getRelatedVideos(video)
-              .timeout(const Duration(seconds: 7));
-        } catch (_) {}
-        if (related == null || related.isEmpty) {
-          final query = [
-            current.title,
-            current.author,
-          ].where((part) => part.trim().isNotEmpty).join(' ');
-          if (query.isNotEmpty) {
-            related = await youtube.search
-                .search(query)
-                .timeout(const Duration(seconds: 7));
-          }
-        }
-        if (related != null) {
-          addAll(
-            related.map((video) {
-              final duration = video.duration;
-              final time = duration == null
-                  ? ''
-                  : duration
-                        .toString()
-                        .split('.')
-                        .first
-                        .replaceFirst(RegExp(r'^0:'), '');
-              return VideoItem(
-                id: video.id.value,
-                title: video.title,
-                author: video.author,
-                channelId: video.channelId.value,
-                duration: time,
-                views: '',
-                thumbnailUrl: video.thumbnails.mediumResUrl,
-                videoUrl: video.url,
-              );
-            }),
-          );
-        }
-      } catch (_) {
-      } finally {
-        youtube.close();
-      }
+    final batches = futures.isEmpty
+        ? const <List<VideoItem>>[]
+        : await Future.wait(futures, eagerError: false);
+    for (final batch in batches) {
+      addAll(batch);
     }
 
-    // 3) InnerTube search fallback keyed on what is actually playing.
-    if (results.length < 8) {
-      final query = [
-        current.title,
-        current.author,
-      ].where((part) => part.trim().isNotEmpty).join(' ');
-      if (query.isNotEmpty) {
-        try {
-          addAll(await searchVideos(query));
-        } catch (_) {}
-      }
-    }
-
-    // 4) Curated pool as the very last resort — never leave the section empty.
-    if (results.isEmpty) {
+    // Fill immediately from the offline curated pool if the network was slow.
+    if (results.length < 4) {
       addAll(getTrendingFeed(_categoryForTitle(current.title)));
     }
 
     return results.take(20).toList();
+  }
+
+  Future<List<VideoItem>> _relatedViaYoutubeExplode(
+    VideoItem current,
+    String parsedId,
+  ) async {
+    final youtube = YoutubeExplode();
+    try {
+      Iterable<Video>? related;
+      try {
+        final video = await youtube.videos.get(parsedId);
+        related = await youtube.videos.getRelatedVideos(video);
+      } catch (_) {}
+      if (related == null || related.isEmpty) {
+        final query = [
+          current.title,
+          current.author,
+        ].where((part) => part.trim().isNotEmpty).join(' ');
+        if (query.isNotEmpty) related = await youtube.search.search(query);
+      }
+      if (related == null) return const [];
+      return related.map((video) {
+        final duration = video.duration;
+        final time = duration == null
+            ? ''
+            : duration
+                  .toString()
+                  .split('.')
+                  .first
+                  .replaceFirst(RegExp(r'^0:'), '');
+        return VideoItem(
+          id: video.id.value,
+          title: video.title,
+          author: video.author,
+          channelId: video.channelId.value,
+          duration: time,
+          views: '',
+          thumbnailUrl: video.thumbnails.mediumResUrl,
+          videoUrl: video.url,
+        );
+      }).toList();
+    } catch (_) {
+      return const [];
+    } finally {
+      youtube.close();
+    }
   }
 
   String _videoKey(VideoItem video) {

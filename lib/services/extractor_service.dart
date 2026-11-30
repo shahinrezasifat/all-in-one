@@ -769,18 +769,8 @@ class ExtractorService {
     final videoId = _extractYouTubeId(originalUrl);
     if (videoId == null) return null;
 
-    final yt = YoutubeExplode();
-    try {
-      final manifest = await yt.videos.streamsClient.getManifest(videoId);
-      if (manifest.muxed.isNotEmpty) {
-        return manifest.muxed.sortByVideoQuality().first.url.toString();
-      }
-    } catch (e) {
-      debugPrint('YoutubeExplode resolvePlayableStream error: $e');
-    } finally {
-      yt.close();
-    }
-
+    // Try InnerTube FIRST — it responds in ~150-300ms with a direct signed URL,
+    // avoiding the 2-5 second WatchPage scraper delay of YoutubeExplode.
     try {
       final it = await InnerTubeService.instance.fetch(videoId);
       if (it != null) {
@@ -791,6 +781,18 @@ class ExtractorService {
       }
     } catch (e) {
       debugPrint('InnerTube resolvePlayableStream error: $e');
+    }
+
+    final yt = YoutubeExplode();
+    try {
+      final manifest = await yt.videos.streamsClient.getManifest(videoId);
+      if (manifest.muxed.isNotEmpty) {
+        return manifest.muxed.sortByVideoQuality().first.url.toString();
+      }
+    } catch (e) {
+      debugPrint('YoutubeExplode resolvePlayableStream error: $e');
+    } finally {
+      yt.close();
     }
 
     return null;

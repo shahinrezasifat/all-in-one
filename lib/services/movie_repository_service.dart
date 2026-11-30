@@ -113,8 +113,13 @@ class MovieRepositoryService extends ChangeNotifier {
     if (hadRetiredRepo) {
       _repositories.removeWhere(_isRetiredExtCloudRepo);
     }
+    final hadRetiredMewtwoRepo = _repositories.any(_isRetiredMewtwoRepo);
+    if (hadRetiredMewtwoRepo) {
+      _repositories.removeWhere(_isRetiredMewtwoRepo);
+    }
     if (_selectedSource != null &&
-        _isRetiredExtCloudId(_selectedSource!.repo)) {
+        (_isRetiredExtCloudId(_selectedSource!.repo) ||
+            _isRetiredMewtwoId(_selectedSource!.repo))) {
       _selectedSource = null;
       await prefs.remove(_selectedSourceKey);
     }
@@ -131,7 +136,8 @@ class MovieRepositoryService extends ChangeNotifier {
     _ensureAllMovieLandRepo();
     if (!wasSeeded ||
         legacyKeys.any(prefs.containsKey) ||
-        hadRetiredRepo) {
+        hadRetiredRepo ||
+        hadRetiredMewtwoRepo) {
       await _save();
     }
     if (!wasSeeded) await prefs.setBool(_seededFlagKey, true);
@@ -156,6 +162,16 @@ class MovieRepositoryService extends ChangeNotifier {
         .toLowerCase()
         .contains('raw.githubusercontent.com/duro92/extcloud/');
   }
+
+  static bool _isRetiredMewtwoId(String id) =>
+      id.trim().toLowerCase() == 'zg_mewtwo_community';
+
+  static bool _isRetiredMewtwoRepo(MovieRepository repo) =>
+      _isRetiredMewtwoId(repo.id) ||
+      repo.shortcode.trim().toLowerCase() == 'mewtwo' ||
+      normalizeRepoUrl(repo.url)
+          .toLowerCase()
+          .contains('raw.githubusercontent.com/mewtwoop1/zangetsu-repo/');
 
   /// The Phisher repo / AllMovieLand provider are part of the shipped catalog.
   /// Re-add them on every launch if a user removed them or upgraded from an
@@ -228,9 +244,8 @@ class MovieRepositoryService extends ChangeNotifier {
       checked++;
       final before = {for (final p in repo.providers) p.id: p.version};
       try {
-        final ok = await refreshRepository(repo.id).timeout(
-          const Duration(seconds: 20),
-        );
+        final ok = await refreshRepository(repo.id)
+            .timeout(const Duration(seconds: 20));
         if (!ok) {
           _deadRepos.add(repo.id);
           failed++;
@@ -239,9 +254,7 @@ class MovieRepositoryService extends ChangeNotifier {
         _deadRepos.remove(repo.id);
         final index = _repositories.indexWhere((r) => r.id == repo.id);
         final current = index >= 0 ? _repositories[index] : repo;
-        final changed = current.providers.any(
-          (p) => before[p.id] != p.version,
-        );
+        final changed = current.providers.any((p) => before[p.id] != p.version);
         // Do not bulk-install every extension. Repos stay available, but only
         // extensions the user installed (plus the built-in AllMovieLand one)
         // remain active; everything else must be installed from inside the repo.
@@ -338,8 +351,7 @@ class MovieRepositoryService extends ChangeNotifier {
         final savedHasRuntime =
             saved.scriptUrl.isNotEmpty || saved.cloudStreamUrl.isNotEmpty;
         final incomingHasRuntime =
-            provider.scriptUrl.isNotEmpty ||
-            provider.cloudStreamUrl.isNotEmpty;
+            provider.scriptUrl.isNotEmpty || provider.cloudStreamUrl.isNotEmpty;
         // Keep an installed package only when the manifest offers no runtime
         // (or uses a different ID). Otherwise adopt the manifest entry so
         // version/logo updates land, while preserving the installed flag.
@@ -348,10 +360,7 @@ class MovieRepositoryService extends ChangeNotifier {
           updated.add(saved);
         } else {
           updated.add(
-            provider.copyWith(
-              isInstalled: true,
-              isEnabled: saved.isEnabled,
-            ),
+            provider.copyWith(isInstalled: true, isEnabled: saved.isEnabled),
           );
         }
       } else {
@@ -1166,24 +1175,6 @@ class MovieRepositoryService extends ChangeNotifier {
           ),
         ],
       ),
-      MovieRepository(
-        id: 'zg_mewtwo_community',
-        name: 'Mewtwo Community',
-        shortcode: 'mewtwo',
-        description:
-            'Mewtwo community QuickJS providers for fast streaming mirrors.',
-        url: normalizeRepoUrl(
-          'https://raw.githubusercontent.com/MewtwoOP1/Zangetsu-repo/main/index.json',
-        ),
-        author: 'MewtwoOP1',
-        version: '1.0.0',
-        iconType: 'stremio',
-        ecosystem: 'zangetsu',
-        isEnabled: true,
-        providerCount: 5,
-        tags: const ['Community', 'Streaming', 'JS Engine'],
-      ),
-
       // =======================================================================
       // 3. Aniyomi Extensions (Anime) - 1
       // =======================================================================
@@ -1523,15 +1514,6 @@ class MovieRepositoryService extends ChangeNotifier {
       'type': 'stremio',
       'ecosystem': 'zangetsu',
     },
-    'mewtwo': {
-      'name': 'Mewtwo Community',
-      'url': 'https://raw.githubusercontent.com/MewtwoOP1/Zangetsu-repo/main/index.json',
-      'desc': 'Mewtwo community QuickJS providers for fast streaming mirrors.',
-      'author': 'MewtwoOP1',
-      'type': 'stremio',
-      'ecosystem': 'zangetsu',
-    },
-
     // 3. Aniyomi Extensions
     'aniyomi': {
       'name': 'yuzono anime-repo',

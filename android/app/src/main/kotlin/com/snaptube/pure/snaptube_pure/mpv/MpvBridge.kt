@@ -143,11 +143,15 @@ object MpvBridge {
             // later double-destroy aborts the process (SIGABRT in FORTIFY).
             val previous = activeView
             if (previous != null && previous !== view) {
-                previous.safeDestroy()
+                // MPVLib is global. Remove its observer while that global
+                // instance is still alive; destroy() tears MPVLib down, and
+                // removing the observer afterward logs "libmpv is not
+                // initialized" during hot reload/platform-view replacement.
                 if (observerAdded) {
                     MPVLib.removeObserver(observer)
                     observerAdded = false
                 }
+                previous.safeDestroy()
                 activeView = null
             }
             val configDir = File(context.filesDir, "mpv").apply { mkdirs() }
@@ -197,8 +201,18 @@ object MpvBridge {
     }
 
     private fun handle(call: MethodCall, result: MethodChannel.Result) {
+        if (call.method == "isReady") {
+            result.success(activeView != null)
+            return
+        }
+        // A Flutter controller can briefly outlive its platform surface while
+        // navigating or hot-reloading. Never forward those late calls to the
+        // process-global MPVLib after the owning view has destroyed it.
+        if (activeView == null) {
+            result.error("player_not_ready", "The native player is not attached.", null)
+            return
+        }
         when (call.method) {
-            "isReady" -> result.success(activeView != null)
             "getState" -> result.success(state())
             "getTracks" -> result.success(
                 try {
@@ -230,18 +244,15 @@ object MpvBridge {
                     .filterKeys { it.isNotBlank() }
                     .map { "${it.key}: ${it.value}" }
                     .joinToString("\r\n")
-                if (fields.isNotEmpty()) {
-                    MPVLib.setOptionString("http-header-fields", fields)
-                }
+                MPVLib.setOptionString("http-header-fields", fields)
+
                 val ua = headers["User-Agent"] ?: headers["user-agent"] ?: DEFAULT_UA
                 MPVLib.setOptionString("user-agent", ua)
                 MPVLib.setOptionString("http-user-agent", ua)
 
-                val ref = headers["Referer"] ?: headers["referer"] ?: headers["Origin"] ?: headers["origin"]
-                if (!ref.isNullOrEmpty()) {
-                    MPVLib.setOptionString("referrer", ref)
-                    MPVLib.setOptionString("http-referrer", ref)
-                }
+                val ref = headers["Referer"] ?: headers["referer"] ?: headers["Origin"] ?: headers["origin"] ?: ""
+                MPVLib.setOptionString("referrer", ref)
+                MPVLib.setOptionString("http-referrer", ref)
 
                 if (isLive) {
                     MPVLib.setOptionString("cache", "yes")
@@ -251,6 +262,7 @@ object MpvBridge {
                 } else {
                     MPVLib.setOptionString("cache", "auto")
                     MPVLib.setOptionString("start", if (position > 0) position.toString() else "0")
+                    MPVLib.setOptionString("demuxer-lavf-o", "")
                 }
                 MPVLib.setPropertyBoolean("pause", false)
                 MPVLib.command("loadfile", path, "replace")
@@ -280,7 +292,11 @@ object MpvBridge {
                     return
                 }
                 val absolute = call.argument<Boolean>("absolute") != false
-                val mode = if (absolute) "absolute+exact" else "relative+exact"
+                // `hr-seek=yes` is already enabled on the view, so a plain
+                // absolute seek is accurate without forcing a full decode from
+                // the last keyframe. Forced +exact on long/HLS files often
+                // reported time-pos 0 mid-seek and snapped the UI to start.
+                val mode = if (absolute) "absolute" else "relative"
                 MPVLib.command("seek", seconds.toString(), mode)
                 result.success(true)
             }

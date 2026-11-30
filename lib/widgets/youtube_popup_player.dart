@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import '../models/video_item.dart';
 import '../services/bookmark_service.dart';
@@ -173,6 +174,48 @@ class _YouTubePopupPlayerState extends State<YouTubePopupPlayer> {
   bool _isSubscribed = false;
   bool _isLiked = false;
   bool _isDisliked = false;
+  bool _savedToWatchLater = false;
+  bool _autoplayNext = true;
+  String? _reactionVideoId;
+  String? _lastAutoplayedUrl;
+
+  String get _reactionKey => (PlayerService.instance.currentItem?.id ??
+          PlayerService.instance.currentItem?.author ??
+          'current')
+      .replaceAll(RegExp(r'[^a-zA-Z0-9_-]'), '_');
+
+  void _maybeAutoplayNext(PlayerService player) {
+    if (!_autoplayNext || !player.isEnded || !player.hasMedia) return;
+    final key = player.currentItem?.videoUrl ?? player.filePath;
+    if (_lastAutoplayedUrl == key) return;
+    final future = _upNext;
+    if (future == null) return;
+    _lastAutoplayedUrl = key;
+    future.then((videos) {
+      if (!mounted || videos.isEmpty || !_autoplayNext) return;
+      if (player.currentItem?.videoUrl == videos.first.videoUrl) return;
+      player.playVideoItem(videos.first);
+    });
+  }
+
+  Future<void> _loadReactions() async {
+    final videoId = _reactionKey;
+    if (_reactionVideoId == videoId) return;
+    _reactionVideoId = videoId;
+    final prefs = await SharedPreferences.getInstance();
+    if (!mounted) return;
+    setState(() {
+      _isSubscribed = prefs.getBool('yt_sub_$videoId') ?? false;
+      _isLiked = prefs.getBool('yt_like_$videoId') ?? false;
+      _isDisliked = prefs.getBool('yt_dislike_$videoId') ?? false;
+      _savedToWatchLater = prefs.getBool('yt_later_$videoId') ?? false;
+    });
+  }
+
+  Future<void> _setReaction(String key, bool value) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool('yt_${key}_$_reactionKey', value);
+  }
 
   // On-screen HUD state for MX-player style swipe gestures
   final _playbackControls = PlaybackControls();
@@ -356,9 +399,7 @@ class _YouTubePopupPlayerState extends State<YouTubePopupPlayer> {
                                             : FontWeight.w600,
                                         color: isSelected
                                             ? accent
-                                            : (isDark
-                                                  ? context.palette.card
-                                                  : context.palette.textPrimary),
+                                            : context.palette.textPrimary,
                                       ),
                                     ),
                                     if (option.subtitle != null) ...[
@@ -401,35 +442,53 @@ class _YouTubePopupPlayerState extends State<YouTubePopupPlayer> {
     return error;
   }
 
-  void _showQualityPicker(BuildContext context, PlayerService player) {
-    final discovered = player.availableQualities;
-    final options = discovered.isNotEmpty
-        ? discovered
-              .map(
-                (format) => (
-                  label: format.label,
-                  subtitle: format.videoOnly
-                      ? 'HD · needs audio merge'
-                      : 'Playable directly',
-                  value: format.label,
-                ),
-              )
-              .toList()
-        : [
-            (label: 'Auto', subtitle: 'Best available', value: 'Auto'),
-            (label: '1080p', subtitle: 'Full HD', value: '1080p'),
-            (label: '720p', subtitle: 'HD', value: '720p'),
-            (label: '480p', subtitle: 'SD', value: '480p'),
-            (label: '360p', subtitle: 'Data saver', value: '360p'),
-          ];
-    _showPlayerOptionSheet<String>(
-      context: context,
-      title: 'Select Video Quality',
-      icon: Icons.tune_rounded,
-      options: options,
-      selected: player.selectedQuality,
-      onSelect: player.setQuality,
+  List<({String label, String value})> _qualityOptions(
+    PlayerService player,
+  ) {
+    final seen = <String>{};
+    final options = player.availableQualities
+        .where((format) => format.label.trim().isNotEmpty)
+        .where((format) => seen.add(format.label.trim()))
+        .map(
+          (format) => (
+            label: format.label.trim(),
+            value: format.label,
+          ),
+        )
+        .toList();
+    if (options.isNotEmpty) return options;
+    return const [
+      (label: 'Auto', value: 'Auto'),
+      (label: '1080p', value: '1080p'),
+      (label: '720p', value: '720p'),
+      (label: '480p', value: '480p'),
+      (label: '360p', value: '360p'),
+    ];
+  }
+
+  /// Anchored dropdown so selecting a resolution does not cover the video.
+  Future<void> _showQualityMenu(
+    BuildContext buttonContext,
+    PlayerService player,
+  ) async {
+    final box = buttonContext.findRenderObject() as RenderBox?;
+    final origin = box?.localToGlobal(Offset.zero) ?? Offset.zero;
+    final size = MediaQuery.sizeOf(buttonContext);
+    final selected = await showMenu<String>(
+      context: buttonContext,
+      position: RelativeRect.fromLTRB(
+        origin.dx,
+        origin.dy,
+        size.width - origin.dx - 70,
+        size.height - origin.dy + 40,
+      ),
+      initialValue: player.selectedQuality,
+      items: [
+        for (final option in _qualityOptions(player))
+          PopupMenuItem<String>(value: option.value, child: Text(option.label)),
+      ],
     );
+    if (selected != null) await player.setQuality(selected);
   }
 
   void _showAudioTrackPicker(BuildContext context, PlayerService player) {
@@ -707,6 +766,12 @@ class _YouTubePopupPlayerState extends State<YouTubePopupPlayer> {
 
         // Expanded YouTube Player View (Portrait)
         final upNext = _recommendationsFor(player.currentItem);
+        if (_reactionVideoId != _reactionKey) {
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (mounted) unawaited(_loadReactions());
+          });
+        }
+        _maybeAutoplayNext(player);
 
         return Positioned.fill(
           child: PopScope<Object?>(
@@ -728,23 +793,69 @@ class _YouTubePopupPlayerState extends State<YouTubePopupPlayer> {
               child: SafeArea(
                 child: Column(
                   children: [
-                    Padding(
-                      padding: EdgeInsets.symmetric(horizontal: 8),
+                    Container(
+                      decoration: BoxDecoration(
+                        gradient: LinearGradient(
+                          colors: [
+                            context.palette.tint(context.palette.primary, .10),
+                            Colors.transparent,
+                          ],
+                        ),
+                      ),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 8,
+                        vertical: 4,
+                      ),
                       child: Row(
                         children: [
                           IconButton(
-                            icon: Icon(Icons.keyboard_arrow_down_rounded),
+                            icon: const Icon(Icons.keyboard_arrow_down_rounded),
                             tooltip: 'Minimize video',
                             onPressed: player.minimize,
                           ),
                           Expanded(
-                            child: Text(
-                              'Now playing',
-                              style: TextStyle(
-                                fontSize: 14,
-                                fontWeight: FontWeight.w600,
-                              ),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Text(
+                                  'Now playing',
+                                  style: TextStyle(
+                                    fontSize: 9,
+                                    letterSpacing: 1.2,
+                                    fontWeight: FontWeight.w800,
+                                    color: context.palette.primary,
+                                  ),
+                                ),
+                                Text(
+                                  player.title,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    fontSize: 12.5,
+                                    fontWeight: FontWeight.w700,
+                                  ),
+                                ),
+                              ],
                             ),
+                          ),
+                          GestureDetector(
+                            onTapDown: (details) => _showSpeedPopup(
+                              context,
+                              player,
+                              details.globalPosition,
+                            ),
+                            child: const IconButton(
+                              icon: Icon(Icons.speed_rounded),
+                              tooltip: 'Speed settings',
+                              onPressed: null,
+                            ),
+                          ),
+                          IconButton(
+                            icon: const Icon(Icons.bedtime_outlined),
+                            tooltip: 'Sleep timer',
+                            onPressed: () =>
+                                _showSleepTimerPicker(context, player),
                           ),
                         ],
                       ),
@@ -799,8 +910,13 @@ class _YouTubePopupPlayerState extends State<YouTubePopupPlayer> {
                             children: [
                               CircleAvatar(
                                 radius: 18,
-                                backgroundColor: context.palette.tint(context.palette.primary, 0.2,),
-                                child: Text(
+                                backgroundColor: context.palette.tint(context.palette.primary, 0.2),
+                                backgroundImage: (player.currentItem?.channelAvatarUrl ?? '').isNotEmpty
+                                    ? NetworkImage(player.currentItem!.channelAvatarUrl!)
+                                    : null,
+                                child: (player.currentItem?.channelAvatarUrl ?? '').isNotEmpty
+                                    ? null
+                                    : Text(
                                   player.author.isNotEmpty
                                       ? player.author[0].toUpperCase()
                                       : 'Y',
@@ -838,6 +954,9 @@ class _YouTubePopupPlayerState extends State<YouTubePopupPlayer> {
                                   setState(() {
                                     _isSubscribed = !_isSubscribed;
                                   });
+                                  unawaited(
+                                    _setReaction('sub', _isSubscribed),
+                                  );
                                   ScaffoldMessenger.of(context).showSnackBar(
                                     SnackBar(
                                       content: Text(
@@ -894,13 +1013,17 @@ class _YouTubePopupPlayerState extends State<YouTubePopupPlayer> {
                                   icon: _isLiked
                                       ? Icons.thumb_up_alt_rounded
                                       : Icons.thumb_up_alt_outlined,
-                                  label: _isLiked ? '49K' : '48K',
+                                  label: 'Like',
                                   isActive: _isLiked,
                                   onTap: () {
                                     setState(() {
                                       _isLiked = !_isLiked;
                                       if (_isLiked) _isDisliked = false;
                                     });
+                                    unawaited(_setReaction('like', _isLiked));
+                                    if (_isLiked) {
+                                      unawaited(_setReaction('dislike', false));
+                                    }
                                     HapticFeedback.lightImpact();
                                   },
                                 ),
@@ -918,6 +1041,10 @@ class _YouTubePopupPlayerState extends State<YouTubePopupPlayer> {
                                       _isDisliked = !_isDisliked;
                                       if (_isDisliked) _isLiked = false;
                                     });
+                                    unawaited(_setReaction('dislike', _isDisliked));
+                                    if (_isDisliked) {
+                                      unawaited(_setReaction('like', false));
+                                    }
                                   },
                                 ),
                                 SizedBox(width: 8),
@@ -927,8 +1054,12 @@ class _YouTubePopupPlayerState extends State<YouTubePopupPlayer> {
                                   icon: Icons.share_rounded,
                                   label: 'Share',
                                   onTap: () {
+                                    final watchUrl =
+                                        player.currentItem?.videoUrl ??
+                                        player.downloadSourceUrl ??
+                                        player.filePath;
                                     Clipboard.setData(
-                                      ClipboardData(text: player.filePath),
+                                      ClipboardData(text: watchUrl),
                                     );
                                     ScaffoldMessenger.of(context).showSnackBar(
                                       SnackBar(
@@ -940,7 +1071,7 @@ class _YouTubePopupPlayerState extends State<YouTubePopupPlayer> {
                                             ),
                                             SizedBox(width: 8),
                                             Text(
-                                              'Stream link copied to clipboard!',
+                                              'Video link copied to clipboard!',
                                             ),
                                           ],
                                         ),
@@ -957,6 +1088,26 @@ class _YouTubePopupPlayerState extends State<YouTubePopupPlayer> {
                                 ),
                                 SizedBox(width: 8),
 
+                                _buildActionButton(
+                                  icon: _savedToWatchLater
+                                      ? Icons.bookmark_added_rounded
+                                      : Icons.bookmark_border_rounded,
+                                  label: _savedToWatchLater
+                                      ? 'Saved'
+                                      : 'Watch later',
+                                  isActive: _savedToWatchLater,
+                                  onTap: () {
+                                    setState(
+                                      () => _savedToWatchLater =
+                                          !_savedToWatchLater,
+                                    );
+                                    unawaited(
+                                      _setReaction('later', _savedToWatchLater),
+                                    );
+                                  },
+                                ),
+                                SizedBox(width: 8),
+
                                 // 9. Save / Bookmark Button
                                 _buildActionButton(
                                   icon: Icons.bookmark_add_rounded,
@@ -964,7 +1115,9 @@ class _YouTubePopupPlayerState extends State<YouTubePopupPlayer> {
                                   onTap: () async {
                                     await BookmarkService.instance.addBookmark(
                                       title: player.title,
-                                      url: player.filePath,
+                                      url: player.currentItem?.videoUrl ??
+                                          player.downloadSourceUrl ??
+                                          player.filePath,
                                     );
                                     if (context.mounted) {
                                       ScaffoldMessenger.of(
@@ -1054,11 +1207,40 @@ class _YouTubePopupPlayerState extends State<YouTubePopupPlayer> {
                                 return Column(
                                   crossAxisAlignment: CrossAxisAlignment.start,
                                   children: [
-                                    Text(
-                                      'Up next',
-                                      style: Theme.of(context)
-                                          .textTheme
-                                          .titleMedium,
+                                    Row(
+                                      children: [
+                                        Expanded(
+                                          child: Text(
+                                            'Up next',
+                                            style: Theme.of(context)
+                                                .textTheme
+                                                .titleMedium,
+                                          ),
+                                        ),
+                                        if (videos.isNotEmpty)
+                                          TextButton.icon(
+                                            onPressed: () =>
+                                                player.playVideoItem(videos.first),
+                                            icon: const Icon(
+                                              Icons.play_arrow_rounded,
+                                              size: 16,
+                                            ),
+                                            label: const Text('Play all'),
+                                          ),
+                                        Column(
+                                          mainAxisSize: MainAxisSize.min,
+                                          children: [
+                                            const Text('Autoplay',
+                                                style: TextStyle(fontSize: 10)),
+                                            Switch(
+                                              value: _autoplayNext,
+                                              onChanged: (value) => setState(
+                                                () => _autoplayNext = value,
+                                              ),
+                                            ),
+                                          ],
+                                        ),
+                                      ],
                                     ),
                                     SizedBox(height: 12),
                                     if (snapshot.connectionState !=
@@ -1128,7 +1310,8 @@ class _YouTubePopupPlayerState extends State<YouTubePopupPlayer> {
                                                               vertical: 1,
                                                             ),
                                                         decoration: BoxDecoration(
-                                                          color: context.palette.textPrimary,
+                                                          color: context.palette
+                                                              .videoScrimAt(.78),
                                                           borderRadius:
                                                               BorderRadius.circular(
                                                                 4,
@@ -1138,8 +1321,9 @@ class _YouTubePopupPlayerState extends State<YouTubePopupPlayer> {
                                                           video.duration,
                                                           style:
                                                               TextStyle(
-                                                                color: Colors
-                                                                    .white,
+                                                                color: context
+                                                                    .palette
+                                                                    .onVideoScrim,
                                                                 fontSize: 10,
                                                                 fontWeight:
                                                                     FontWeight
@@ -1392,7 +1576,10 @@ class _YouTubePopupPlayerState extends State<YouTubePopupPlayer> {
                 // `totalSeconds` is set from metadata before libmpv has any
                 // frame, so it cannot tell us the surface is ready. width/height
                 // are reported by mpv only after a real video frame is decoded.
-                if (player.isEngineActive && player.mpv.width > 0)
+                // The platform view must exist whenever the engine is active:
+                // its creation callback marks the controller ready and releases
+                // the pending mpv.load(). Gating on width>0 deadlocked playback.
+                if (player.isEngineActive)
                   _buildVideoPlayerWithAspect(player)
                 else
                   SmartNetworkImage(
@@ -1910,11 +2097,12 @@ class _YouTubePopupPlayerState extends State<YouTubePopupPlayer> {
                               ),
                               SizedBox(
                                 width: 64,
-                                child: TextButton(
+                                child: Builder(
+                                  builder: (buttonContext) => TextButton(
                                   onPressed: player.isSwitchingSource
                                       ? null
                                       : () =>
-                                            _showQualityPicker(context, player),
+                                            _showQualityMenu(buttonContext, player),
                                   style: TextButton.styleFrom(
                                     foregroundColor: context.palette.onScrim,
                                     padding: EdgeInsets.zero,
@@ -1937,6 +2125,7 @@ class _YouTubePopupPlayerState extends State<YouTubePopupPlayer> {
                                         ),
                                 ),
                               ),
+                              ),
                               if (player.hasMultipleAudioTracks)
                                 _controlIcon(
                                   'Audio language',
@@ -1944,10 +2133,17 @@ class _YouTubePopupPlayerState extends State<YouTubePopupPlayer> {
                                   () => _showAudioTrackPicker(context, player),
                                   active: player.selectedAudioTrackId != null,
                                 ),
-                              _controlIcon(
-                                'Playback speed',
-                                Icons.speed_rounded,
-                                () => _showSpeedPicker(context, player),
+                              GestureDetector(
+                                onTapDown: (details) => _showSpeedPopup(
+                                  context,
+                                  player,
+                                  details.globalPosition,
+                                ),
+                                child: _controlIcon(
+                                  'Playback speed',
+                                  Icons.speed_rounded,
+                                  () {},
+                                ),
                               ),
                               _controlIcon(
                                 'Audio only',
@@ -1958,7 +2154,7 @@ class _YouTubePopupPlayerState extends State<YouTubePopupPlayer> {
                               _controlIcon(
                                 'Subtitles (libmpv)',
                                 Icons.closed_caption_outlined,
-                                () => _toggleCaptions(player),
+                                () => _showSubtitlePicker(context, player),
                                 active: false,
                               ),
                               _controlIcon(
@@ -1991,7 +2187,20 @@ class _YouTubePopupPlayerState extends State<YouTubePopupPlayer> {
       child: Transform.scale(
         scale: _zoom.value,
         alignment: Alignment.center,
-        child: MpvVideoView(controller: player.mpv),
+        child: Stack(
+          fit: StackFit.expand,
+          children: [
+            MpvVideoView(controller: player.mpv),
+            if (player.mpv.width <= 0)
+              SmartNetworkImage(
+                url: player.thumbnailUrl,
+                fit: BoxFit.cover,
+                placeholderColor: context.palette.background,
+                placeholderIcon: Icons.play_arrow_rounded,
+                accentColor: context.palette.primary,
+              ),
+          ],
+        ),
       ),
     );
   }
@@ -2014,36 +2223,62 @@ class _YouTubePopupPlayerState extends State<YouTubePopupPlayer> {
     );
   }
 
-  void _toggleCaptions(PlayerService player) {
-    // libmpv renders embedded/subtitle tracks natively — there is no separate
-    // Flutter caption overlay to toggle any more.
-    ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(
-        content: Text(
-          'Subtitles are handled by libmpv from the stream’s own tracks.',
+  void _showSubtitlePicker(BuildContext context, PlayerService player) {
+    final tracks = player.mpv.tracks.where((t) => t.type == 'sub').toList();
+    if (tracks.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('No subtitle tracks in this stream.'),
+          behavior: SnackBarBehavior.floating,
         ),
-      ),
+      );
+      return;
+    }
+    _showPlayerOptionSheet<int>(
+      context: context,
+      title: 'Subtitles',
+      icon: Icons.subtitles_rounded,
+      options: [
+        (label: 'Off', subtitle: 'No subtitles', value: -1),
+        for (final track in tracks)
+          (
+            label: track.label.isEmpty ? 'Track ${track.id}' : track.label,
+            subtitle: track.language.isEmpty ? 'Subtitle track' : track.language,
+            value: track.id,
+          ),
+      ],
+      selected: null,
+      onSelect: (id) async {
+        await player.mpv.selectTrack('sub', id);
+        return true;
+      },
     );
   }
 
-  void _showSpeedPicker(BuildContext context, PlayerService player) {
-    _showPlayerOptionSheet<double>(
+  /// Popup slider anchored above the speed button. The video keeps playing.
+  void _showSpeedPopup(
+    BuildContext context,
+    PlayerService player,
+    Offset position,
+  ) {
+    final size = MediaQuery.sizeOf(context);
+    final left = position.dx.clamp(12.0, size.width - 188.0);
+    final top = (position.dy - 104).clamp(12.0, size.height - 116.0);
+    showGeneralDialog<void>(
       context: context,
-      title: 'Playback Speed',
-      icon: Icons.speed_rounded,
-      options: [
-        for (final speed in [0.5, 0.75, 1.0, 1.25, 1.5, 2.0])
-          (
-            label: '${speed}×',
-            subtitle: speed == 1.0 ? 'Normal speed' : null,
-            value: speed,
+      barrierColor: Colors.transparent,
+      barrierDismissible: true,
+      barrierLabel: MaterialLocalizations.of(context).modalBarrierDismissLabel,
+      transitionDuration: const Duration(milliseconds: 180),
+      pageBuilder: (ctx, animation, secondary) => Stack(
+        children: [
+          Positioned(
+            left: left,
+            top: top,
+            child: _SpeedSliderCard(player: player),
           ),
-      ],
-      selected: player.playbackSpeed,
-      onSelect: (speed) async {
-        player.setSpeed(speed);
-        return true;
-      },
+        ],
+      ),
     );
   }
 
@@ -2088,8 +2323,15 @@ class _YouTubePopupPlayerState extends State<YouTubePopupPlayer> {
                       placeholderIcon: Icons.play_arrow_rounded,
                       accentColor: context.palette.primary,
                     ),
-                    if (player.mpv.width > 0)
-                      MpvVideoView(controller: player.mpv),
+                    MpvVideoView(controller: player.mpv),
+                    if (player.mpv.width <= 0)
+                      SmartNetworkImage(
+                        url: player.thumbnailUrl,
+                        fit: BoxFit.cover,
+                        placeholderColor: context.palette.background,
+                        placeholderIcon: Icons.play_arrow_rounded,
+                        accentColor: context.palette.primary,
+                      ),
                     Positioned(
                       top: 4,
                       right: 4,
@@ -2247,6 +2489,71 @@ class _YouTubePopupPlayerState extends State<YouTubePopupPlayer> {
               ),
             ),
           ),
+        ),
+      ),
+    );
+  }
+}
+
+class _SpeedSliderCard extends StatefulWidget {
+  const _SpeedSliderCard({required this.player});
+
+  final PlayerService player;
+
+  @override
+  State<_SpeedSliderCard> createState() => _SpeedSliderCardState();
+}
+
+class _SpeedSliderCardState extends State<_SpeedSliderCard> {
+  @override
+  Widget build(BuildContext context) {
+    final p = context.palette;
+    final speed = widget.player.playbackSpeed.clamp(0.25, 4.0);
+    return Material(
+      color: Colors.transparent,
+      child: Container(
+        width: 184,
+        padding: const EdgeInsets.fromLTRB(12, 10, 12, 4),
+        decoration: BoxDecoration(
+          color: p.surface,
+          borderRadius: BorderRadius.circular(16),
+          border: Border.all(color: p.border),
+          boxShadow: [
+            BoxShadow(
+              color: p.shadowAt(0.4),
+              blurRadius: 20,
+              offset: const Offset(0, 8),
+            ),
+          ],
+        ),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Row(
+              children: [
+                Icon(Icons.speed_rounded, size: 16, color: p.primary),
+                const SizedBox(width: 6),
+                Text(
+                  '${speed.toStringAsFixed(2)}×',
+                  style: TextStyle(
+                    color: p.textPrimary,
+                    fontWeight: FontWeight.w800,
+                    fontSize: 13,
+                  ),
+                ),
+              ],
+            ),
+            Slider(
+              value: speed,
+              min: 0.25,
+              max: 4.0,
+              divisions: 15,
+              label: '${speed.toStringAsFixed(2)}×',
+              onChanged: (value) {
+                setState(() => widget.player.setSpeed(value));
+              },
+            ),
+          ],
         ),
       ),
     );

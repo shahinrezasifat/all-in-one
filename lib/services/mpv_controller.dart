@@ -213,8 +213,9 @@ class MpvController extends ChangeNotifier {
     if (_disposed || event is! Map) return;
     final type = event['type'];
     if (type == 'event') {
+      final eventId = (event['id'] as num?)?.toInt();
       // MPV_EVENT_END_FILE = 7. libmpv reports load failures here.
-      if (event['id'] == 7) {
+      if (eventId == 7) {
         final raw = event['value']?.toString();
         if (raw != null && raw.isNotEmpty) {
           try {
@@ -229,8 +230,15 @@ class MpvController extends ChangeNotifier {
           } catch (_) {}
         }
       }
-      unawaited(refresh());
-      _notify();
+      // Property changes (position, pause, tracks, size, etc.) already arrive
+      // on this EventChannel. Querying the entire native state for every mpv
+      // event caused redundant platform-channel traffic during playback.
+      // Refresh only around file lifecycle transitions where properties may
+      // change together before their individual notifications are delivered.
+      if (eventId == 6 || eventId == 7 || eventId == 8 || eventId == 21) {
+        unawaited(refresh());
+      }
+      if (eventId == 7) _notify();
       return;
     }
     if (type != 'property') return;

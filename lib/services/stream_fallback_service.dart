@@ -114,6 +114,7 @@ class StreamFallbackService {
   static Future<bool> probeLiveStream(
     String url, {
     Map<String, String> headers = const {},
+    Duration timeout = const Duration(seconds: 6),
   }) async {
     final uri = Uri.tryParse(url.trim());
     if (uri == null ||
@@ -126,9 +127,7 @@ class StreamFallbackService {
       final request = http.Request('GET', uri)
         ..headers.addAll(headers)
         ..headers['Range'] = 'bytes=0-16383';
-      final response = await client.send(request).timeout(
-        const Duration(seconds: 6),
-      );
+      final response = await client.send(request).timeout(timeout);
       return response.statusCode >= 200 && response.statusCode < 300;
     } catch (_) {
       return false;

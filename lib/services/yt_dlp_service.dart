@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart';
 import 'package:ytdlp_flutter/ytdlp_flutter.dart';
 
 import 'download_size_probe.dart';
+import 'inner_tube_service.dart';
 
 /// A quality tier parsed from yt-dlp's real format list. [selector] is passed
 /// straight to yt-dlp's `-f` option by [Ytdlp.downloadAudio].
@@ -92,6 +93,7 @@ class YtDlpService {
     String url, {
     String? format,
     Map<String, String> headers = const {},
+    Duration timeout = const Duration(seconds: 6),
   }) async {
     if (!supported) return null;
     final canonical = youtubeVideoUrl(url) ?? url.trim();
@@ -111,10 +113,10 @@ class YtDlpService {
       format: format,
       headers: headers,
     ).timeout(
-      const Duration(seconds: 6),
+      timeout,
       onTimeout: () => throw TimeoutException(
         'The on-device engine took too long to read this video',
-        const Duration(seconds: 6),
+        timeout,
       ),
     );
     if (format == null && headers.isEmpty) {
@@ -158,6 +160,61 @@ class YtDlpService {
       return null;
     }
     return read(root);
+  }
+
+  /// Finds a single progressive (video + audio) URL that libmpv can open
+  /// directly. YoutubeExplode/InnerTube URLs are frequently expired or n-
+  /// throttled now; yt-dlp is the resolver that still returns fresh signed
+  /// links, so playback should use it too.
+  Future<({String url, Map<String, String> headers})?> resolvePlayableStream(
+    String url,
+  ) async {
+    // Cold start: the engine is still unpacking itself. Let the caller fall
+    // back to the fast InnerTube resolver instead of waiting on a cold yt-dlp.
+    if (!isReady) return null;
+    final info = await resolve(
+      url,
+      timeout: const Duration(seconds: 6),
+    );
+    if (info == null) return null;
+    final rawFormats = info.raw?['formats'];
+    final formats = rawFormats is List
+        ? rawFormats
+        : [if (info.raw != null) info.raw];
+
+    Map<String, dynamic>? best;
+    var bestHeight = 0;
+    for (final entry in formats) {
+      if (entry is! Map) continue;
+      final format = Map<String, dynamic>.from(entry);
+      final link = (format['url'] as String?)?.trim() ?? '';
+      if (link.isEmpty || !link.startsWith('http')) continue;
+      if ((format['vcodec'] ?? 'none').toString() == 'none') continue;
+      if ((format['acodec'] ?? 'none').toString() == 'none') continue;
+      final height = (format['height'] as num?)?.toInt() ?? 0;
+      if (height <= 0 || height > 2160) continue;
+      final isMp4 = (format['ext'] ?? '').toString() == 'mp4';
+      final score = height + (isMp4 ? 10000 : 0);
+      final bestScore = bestHeight + (best?['ext'] == 'mp4' ? 10000 : 0);
+      if (best == null || score > bestScore) {
+        best = format;
+        bestHeight = height;
+      }
+    }
+    if (best == null) return null;
+
+    final headers = <String, String>{};
+    final rawHeaders = best['http_headers'];
+    if (rawHeaders is Map) {
+      rawHeaders.forEach((key, value) {
+        if (key is String && value != null) headers[key] = value.toString();
+      });
+    }
+    headers.putIfAbsent(
+      'User-Agent',
+      () => InnerTubeService.userAgentForUrl(best!['url'] as String),
+    );
+    return (url: best['url'] as String, headers: headers);
   }
 
   /// Builds a clean quality ladder from the full yt-dlp info dict.

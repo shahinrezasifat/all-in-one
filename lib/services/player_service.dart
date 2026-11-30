@@ -14,6 +14,7 @@ import 'media_mux_service.dart';
 import 'mpv_controller.dart';
 import 'playback_controls.dart';
 import 'stream_fallback_service.dart';
+import 'yt_dlp_service.dart';
 
 enum PlayerViewState { hidden, minimized, expanded }
 
@@ -102,6 +103,11 @@ class PlayerService extends ChangeNotifier {
   bool get isHidden => _viewState == PlayerViewState.hidden;
   bool get hasMedia => _title.isNotEmpty;
   bool get isPlaying => _isPlaying;
+
+  /// True on the frame after playback reached the end of the current item.
+  /// Consumers (e.g. the Up next popup) use it to auto-advance.
+  bool get isEnded => _ended;
+  bool _ended = false;
   String get title => _title;
   String get author => _author;
   String get thumbnailUrl => _thumbnailUrl;
@@ -170,6 +176,7 @@ class PlayerService extends ChangeNotifier {
     Duration position = Duration.zero,
   }) {
     final request = ++_playbackRequest;
+    _ended = false;
     _playbackTimer?.cancel();
     unawaited(_disposeEngine());
     _isResolving = false;
@@ -209,10 +216,27 @@ class PlayerService extends ChangeNotifier {
     if (isWatchPage) {
       _isResolving = true;
       notifyListeners();
+      // Playback must not wait on yt-dlp: its Python resolver can take >12s
+      // (or stall entirely) on some networks. The in-process InnerTube/
+      // YoutubeExplode resolver returns a muxed link quickly, so try it first.
+      // yt-dlp remains the downloader's resolver and is only a fallback here.
       try {
         url = await ExtractorService.instance.resolvePlayableStream(url) ?? '';
       } on Exception {
         url = '';
+      }
+      if (url.isEmpty) {
+        try {
+          final resolved = await YtDlpService.instance.resolvePlayableStream(
+            originalUrl,
+          );
+          if (resolved != null) {
+            url = resolved.url;
+            _sourceHeaders = resolved.headers;
+          }
+        } on Exception catch (error) {
+          debugPrint('yt-dlp playback fallback failed: $error');
+        }
       }
       if (request != _playbackRequest) return;
       _isResolving = false;
@@ -235,6 +259,17 @@ class PlayerService extends ChangeNotifier {
         if (fresh != null && fresh.isNotEmpty) {
           _filePath = fresh;
           started = await _startEngine(fresh, request);
+        }
+        if (!started) {
+          final freshYt = await YtDlpService.instance.resolvePlayableStream(
+            originalUrl,
+          );
+          if (request != _playbackRequest) return;
+          if (freshYt != null) {
+            _sourceHeaders = freshYt.headers;
+            _filePath = freshYt.url;
+            started = await _startEngine(freshYt.url, request);
+          }
         }
       } on Exception catch (error) {
         debugPrint('Playback retry failed: $error');
@@ -289,6 +324,7 @@ class PlayerService extends ChangeNotifier {
     }
 
     final request = ++_playbackRequest;
+    _ended = false;
     _queue.clear();
     _queueIndex = -1;
     _playbackTimer?.cancel();
@@ -484,6 +520,7 @@ class PlayerService extends ChangeNotifier {
         return;
       }
       _isPlaying = false; // Reached end of track.
+      _ended = true;
       playingChanged = true;
       // Auto-advance a queued/shuffled playlist once the current item ends.
       if (_queue.length > 1) {
@@ -559,6 +596,7 @@ class PlayerService extends ChangeNotifier {
     _engineActive = true;
     _isPlaying = true;
     _viewState = PlayerViewState.minimized;
+    _ended = false;
     _lastNotifiedSecond = -1;
     _playbackTimer?.cancel();
     notifyListeners();

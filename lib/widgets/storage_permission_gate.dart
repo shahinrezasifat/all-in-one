@@ -1,5 +1,7 @@
 import 'dart:io';
+
 import 'package:flutter/material.dart';
+
 import '../services/download_manager.dart';
 import '../services/permission_service.dart';
 import '../theme/app_palette.dart';
@@ -7,10 +9,7 @@ import '../theme/app_palette.dart';
 class StoragePermissionGate extends StatefulWidget {
   final Widget child;
 
-  StoragePermissionGate({
-    super.key,
-    required this.child,
-  });
+  StoragePermissionGate({super.key, required this.child});
 
   @override
   State<StoragePermissionGate> createState() => _StoragePermissionGateState();
@@ -18,7 +17,6 @@ class StoragePermissionGate extends StatefulWidget {
 
 class _StoragePermissionGateState extends State<StoragePermissionGate>
     with WidgetsBindingObserver {
-  bool _isChecking = true;
   bool _hasStorage = false;
   bool _hasBattery = false;
   bool _hasNotif = false;
@@ -48,12 +46,16 @@ class _StoragePermissionGateState extends State<StoragePermissionGate>
   Future<void> _checkStatusSilently() async {
     if (!Platform.isAndroid) return;
     final storageOk = await PermissionService.instance.hasStoragePermission();
-    final batteryOk = await PermissionService.instance.hasBatteryOptimizationPermission();
-    final notifOk = await PermissionService.instance.hasNotificationPermission();
+    final setupComplete = await PermissionService.instance
+        .hasCompletedStartupPermissionSetup();
+    final batteryOk = await PermissionService.instance
+        .hasBatteryOptimizationPermission();
+    final notifOk = await PermissionService.instance
+        .hasNotificationPermission();
 
     if (mounted) {
       setState(() {
-        _hasStorage = storageOk;
+        _hasStorage = storageOk || setupComplete;
         _hasBattery = batteryOk;
         _hasNotif = notifOk;
       });
@@ -67,26 +69,31 @@ class _StoragePermissionGateState extends State<StoragePermissionGate>
     if (!Platform.isAndroid) {
       setState(() {
         _hasStorage = true;
-        _isChecking = false;
       });
       return;
     }
 
     final storageOk = await PermissionService.instance.hasStoragePermission();
-    final batteryOk = await PermissionService.instance.hasBatteryOptimizationPermission();
-    final notifOk = await PermissionService.instance.hasNotificationPermission();
+    final setupComplete = await PermissionService.instance
+        .hasCompletedStartupPermissionSetup();
+    if (storageOk && !setupComplete) {
+      await PermissionService.instance.markStartupPermissionSetupComplete();
+    }
+    final batteryOk = await PermissionService.instance
+        .hasBatteryOptimizationPermission();
+    final notifOk = await PermissionService.instance
+        .hasNotificationPermission();
 
     if (mounted) {
       setState(() {
-        _hasStorage = storageOk;
+        _hasStorage = storageOk || setupComplete;
         _hasBattery = batteryOk;
         _hasNotif = notifOk;
-        _isChecking = false;
       });
     }
 
     // If storage is not granted on launch, auto-request permissions once
-    if (!storageOk && !_promptedOnce) {
+    if (!storageOk && !setupComplete && !_promptedOnce) {
       _promptedOnce = true;
       WidgetsBinding.instance.addPostFrameCallback((_) {
         _handleRequestAll();
@@ -99,10 +106,14 @@ class _StoragePermissionGateState extends State<StoragePermissionGate>
     setState(() => _isRequesting = true);
 
     try {
-      final results = await PermissionService.instance.requestAllStartupPermissions();
+      final results = await PermissionService.instance
+          .requestAllStartupPermissions();
       final storageOk = results['storage'] == true;
       final batteryOk = results['battery'] == true;
       final notifOk = results['notification'] == true;
+      if (storageOk) {
+        await PermissionService.instance.markStartupPermissionSetupComplete();
+      }
 
       if (mounted) {
         setState(() {
@@ -119,15 +130,23 @@ class _StoragePermissionGateState extends State<StoragePermissionGate>
             SnackBar(
               backgroundColor: context.palette.success,
               behavior: SnackBarBehavior.floating,
-              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(12),
+              ),
               content: Row(
                 children: [
-                  Icon(Icons.check_circle_rounded, color: context.palette.onAccent),
+                  Icon(
+                    Icons.check_circle_rounded,
+                    color: context.palette.onAccent,
+                  ),
                   SizedBox(width: 10),
                   Expanded(
                     child: Text(
                       'স্টোরেজ পারমিশন অনুমোদিত হয়েছে! অ্যাপে স্বাগতম।',
-                      style: TextStyle(color: context.palette.onAccent, fontWeight: FontWeight.bold),
+                      style: TextStyle(
+                        color: context.palette.onAccent,
+                        fontWeight: FontWeight.bold,
+                      ),
                     ),
                   ),
                 ],
@@ -139,11 +158,16 @@ class _StoragePermissionGateState extends State<StoragePermissionGate>
             SnackBar(
               backgroundColor: context.palette.error,
               behavior: SnackBarBehavior.floating,
-              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(12),
+              ),
               duration: Duration(seconds: 4),
               content: Text(
                 'স্টোরেজ পারমিশন ছাড়া অ্যাপ ওপেন করা যাবে না। অনুগ্রহ করে পারমিশন দিন।',
-                style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold),
+                style: const TextStyle(
+                  color: Colors.white,
+                  fontWeight: FontWeight.bold,
+                ),
               ),
             ),
           );
@@ -160,42 +184,9 @@ class _StoragePermissionGateState extends State<StoragePermissionGate>
 
   @override
   Widget build(BuildContext context) {
-    if (_isChecking) {
-      return Scaffold(
-        backgroundColor: context.palette.background,
-        body: Center(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Container(
-                width: 72,
-                height: 72,
-                decoration: BoxDecoration(
-                  gradient: LinearGradient(
-                    colors: [context.palette.primary, context.palette.info],
-                  ),
-                  borderRadius: BorderRadius.circular(20),
-                  boxShadow: [
-                    BoxShadow(
-                      color: context.palette.tint(context.palette.primary, 0.4),
-                      blurRadius: 20,
-                    ),
-                  ],
-                ),
-                child: Icon(Icons.download_rounded, color: context.palette.textPrimary, size: 40),
-              ),
-              SizedBox(height: 24),
-              SizedBox(
-                width: 24,
-                height: 24,
-                child: CircularProgressIndicator(strokeWidth: 2.5, color: context.palette.primary),
-              ),
-            ],
-          ),
-        ),
-      );
-    }
-
+    // Permission status is checked in the background. The app opens straight
+    // into the requested page instead of holding it behind a splash/loader.
+    // If storage turns out to be missing, the gate below is shown instead.
     // If storage permission is granted (the mandatory requirement), render main app!
     if (_hasStorage || !Platform.isAndroid) {
       return widget.child;
@@ -203,10 +194,10 @@ class _StoragePermissionGateState extends State<StoragePermissionGate>
 
     // Otherwise, block entry with mandatory permission screen
     final isDark = Theme.of(context).brightness == Brightness.dark;
-    final bg = isDark ? context.palette.background : context.palette.card;
+    final bg = context.palette.background;
     final cardBg = context.palette.card;
-    final borderCol = isDark ? context.palette.border : context.palette.card;
-    final textCol = isDark ? context.palette.card : context.palette.background;
+    final borderCol = context.palette.border;
+    final textCol = context.palette.textPrimary;
     final subTextCol = context.palette.textSecondary;
 
     return Scaffold(
@@ -214,7 +205,7 @@ class _StoragePermissionGateState extends State<StoragePermissionGate>
       body: SafeArea(
         child: Center(
           child: SingleChildScrollView(
-            padding: EdgeInsets.symmetric(horizontal: 24, vertical: 20),
+            padding: EdgeInsets.symmetric(horizontal: 22, vertical: 24),
             child: ConstrainedBox(
               constraints: BoxConstraints(maxWidth: 500),
               child: Column(
@@ -224,36 +215,74 @@ class _StoragePermissionGateState extends State<StoragePermissionGate>
                   // App Icon with pulsing glow
                   Center(
                     child: Container(
-                      width: 80,
-                      height: 80,
+                      width: 84,
+                      height: 84,
                       decoration: BoxDecoration(
                         gradient: LinearGradient(
-                          colors: [context.palette.primary, context.palette.info],
+                          colors: [
+                            context.palette.primary,
+                            context.palette.info,
+                          ],
                           begin: Alignment.topLeft,
                           end: Alignment.bottomRight,
                         ),
-                        borderRadius: BorderRadius.circular(24),
+                        borderRadius: BorderRadius.circular(27),
                         boxShadow: [
                           BoxShadow(
-                            color: context.palette.tint(context.palette.primary, 0.45),
+                            color: context.palette.tint(
+                              context.palette.primary,
+                              0.45,
+                            ),
                             blurRadius: 28,
                             spreadRadius: 2,
                             offset: Offset(0, 6),
                           ),
                         ],
                       ),
-                      child: Icon(Icons.security_update_good_rounded, color: context.palette.textPrimary, size: 44),
+                      child: Icon(
+                        Icons.security_update_good_rounded,
+                        color: context.palette.textPrimary,
+                        size: 44,
+                      ),
                     ),
                   ),
 
                   SizedBox(height: 22),
+                  Center(
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 6,
+                      ),
+                      decoration: BoxDecoration(
+                        color: context.palette.selectedBg,
+                        borderRadius: BorderRadius.circular(30),
+                        border: Border.all(
+                          color: context.palette.tint(
+                            context.palette.primary,
+                            .2,
+                          ),
+                        ),
+                      ),
+                      child: Text(
+                        'প্রথমবারের সেটআপ',
+                        style: TextStyle(
+                          color: context.palette.primary,
+                          fontSize: 11,
+                          fontWeight: FontWeight.w800,
+                          letterSpacing: .2,
+                        ),
+                      ),
+                    ),
+                  ),
+                  SizedBox(height: 12),
 
                   // Title
                   Text(
                     'প্রয়োজনীয় পারমিশন দিন',
                     textAlign: TextAlign.center,
                     style: TextStyle(
-                      fontSize: 22,
+                      fontSize: 23,
                       fontWeight: FontWeight.w900,
                       color: textCol,
                       letterSpacing: -0.3,
@@ -329,21 +358,30 @@ class _StoragePermissionGateState extends State<StoragePermissionGate>
                     style: ElevatedButton.styleFrom(
                       backgroundColor: context.palette.primary,
                       foregroundColor: context.palette.card,
-                      padding: EdgeInsets.symmetric(vertical: 16),
-                      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
-                      elevation: 5,
-                      shadowColor: context.palette.tint(context.palette.primary, 0.5),
+                      padding: EdgeInsets.symmetric(vertical: 17),
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(18),
+                      ),
+                      elevation: isDark ? 0 : 3,
+                      shadowColor: context.palette.shadowAt(.25),
                     ),
                     child: _isRequesting
                         ? SizedBox(
                             width: 22,
                             height: 22,
-                            child: CircularProgressIndicator(strokeWidth: 2.5, color: context.palette.card),
+                            child: CircularProgressIndicator(
+                              strokeWidth: 2.5,
+                              color: context.palette.card,
+                            ),
                           )
                         : Row(
                             mainAxisAlignment: MainAxisAlignment.center,
                             children: [
-                              Icon(Icons.lock_open_rounded, size: 20, color: context.palette.textPrimary),
+                              Icon(
+                                Icons.lock_open_rounded,
+                                size: 20,
+                                color: context.palette.textPrimary,
+                              ),
                               SizedBox(width: 8),
                               Text(
                                 'পারমিশন নিশ্চিত করুন (Grant Permission)',
@@ -363,13 +401,24 @@ class _StoragePermissionGateState extends State<StoragePermissionGate>
                   OutlinedButton.icon(
                     onPressed: _handleOpenSettings,
                     style: OutlinedButton.styleFrom(
-                      padding: EdgeInsets.symmetric(vertical: 14),
-                      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+                      padding: EdgeInsets.symmetric(vertical: 15),
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(18),
+                      ),
+                      side: BorderSide(color: borderCol),
                     ),
-                    icon: Icon(Icons.settings_rounded, size: 18, color: subTextCol),
+                    icon: Icon(
+                      Icons.settings_rounded,
+                      size: 18,
+                      color: subTextCol,
+                    ),
                     label: Text(
                       'সেটিংস খুলুন (Open Settings)',
-                      style: TextStyle(fontSize: 14, color: subTextCol, fontWeight: FontWeight.w600),
+                      style: TextStyle(
+                        fontSize: 14,
+                        color: subTextCol,
+                        fontWeight: FontWeight.w600,
+                      ),
                     ),
                   ),
 
@@ -385,7 +434,11 @@ class _StoragePermissionGateState extends State<StoragePermissionGate>
                     child: Row(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        Icon(Icons.info_outline_rounded, color: context.palette.info, size: 18),
+                        Icon(
+                          Icons.info_outline_rounded,
+                          color: context.palette.info,
+                          size: 18,
+                        ),
                         SizedBox(width: 8),
                         Expanded(
                           child: Text(
@@ -426,7 +479,15 @@ class _StoragePermissionGateState extends State<StoragePermissionGate>
       padding: EdgeInsets.all(14),
       decoration: BoxDecoration(
         color: cardBg,
-        borderRadius: BorderRadius.circular(16),
+        borderRadius: BorderRadius.circular(18),
+        border: Border.all(color: borderCol.withValues(alpha: .75)),
+        boxShadow: [
+          BoxShadow(
+            color: context.palette.shadowAt(context.palette.isDark ? .08 : .06),
+            blurRadius: 18,
+            offset: const Offset(0, 6),
+          ),
+        ],
       ),
       child: Row(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -463,8 +524,14 @@ class _StoragePermissionGateState extends State<StoragePermissionGate>
                         color: isGranted
                             ? context.palette.tint(context.palette.success, 0.2)
                             : (isMandatory
-                                ? context.palette.tint(context.palette.error, 0.2)
-                                : context.palette.tint(context.palette.textSecondary, 0.2)),
+                                  ? context.palette.tint(
+                                      context.palette.critical,
+                                      0.2,
+                                    )
+                                  : context.palette.tint(
+                                      context.palette.textSecondary,
+                                      0.2,
+                                    )),
                         borderRadius: BorderRadius.circular(8),
                       ),
                       child: Text(
@@ -474,7 +541,9 @@ class _StoragePermissionGateState extends State<StoragePermissionGate>
                           fontWeight: FontWeight.bold,
                           color: isGranted
                               ? context.palette.success
-                              : (isMandatory ? context.palette.error : subTextCol),
+                              : (isMandatory
+                                    ? context.palette.critical
+                                    : subTextCol),
                         ),
                       ),
                     ),
@@ -483,7 +552,11 @@ class _StoragePermissionGateState extends State<StoragePermissionGate>
                 SizedBox(height: 4),
                 Text(
                   subtitle,
-                  style: TextStyle(color: subTextCol, fontSize: 11.5, height: 1.35),
+                  style: TextStyle(
+                    color: subTextCol,
+                    fontSize: 11.5,
+                    height: 1.35,
+                  ),
                 ),
               ],
             ),

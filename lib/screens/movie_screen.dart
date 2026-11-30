@@ -10,6 +10,7 @@ import '../services/movie_repository_service.dart';
 import '../services/provider_engine/cloudstream_runtime.dart';
 import '../services/provider_engine/provider_engine_service.dart';
 import '../services/settings_service.dart';
+import '../services/stream_fallback_service.dart';
 import '../services/watch_history_service.dart';
 import '../theme/app_palette.dart';
 import 'filter_screen.dart';
@@ -69,6 +70,13 @@ class _MovieScreenState extends State<MovieScreen> {
   _SourceMode? get _chosenMode => _chosenModes[_sourceId(_source)];
   String? _channelCountry;
   String? _channelLanguage;
+  final Set<String> _liveChannelIds = {};
+  double _channelAnalysisProgress = 0;
+  // Analysis is opt-in. Before the first run, channels remain visible without
+  // claiming they are live; after a run only confirmed channels get a badge.
+  bool _channelAnalysisDone = false;
+  String? _channelAnalysisKey;
+  int _channelAnalysisRun = 0;
   bool get _isLiveTvMode =>
       (_chosenMode ??
           _detectedMode ??
@@ -127,8 +135,7 @@ class _MovieScreenState extends State<MovieScreen> {
         .firstOrNull;
     if (repository?.isAdult == true) return true;
     return repository?.providers.any(
-          (provider) =>
-              provider.id == item.providerId && provider.isAdult,
+          (provider) => provider.id == item.providerId && provider.isAdult,
         ) ??
         false;
   }
@@ -201,6 +208,11 @@ class _MovieScreenState extends State<MovieScreen> {
         _tag = null;
         _channelCountry = null;
         _channelLanguage = null;
+        _liveChannelIds.clear();
+        _channelAnalysisKey = null;
+        _channelAnalysisProgress = 0;
+        _channelAnalysisDone = true;
+        _channelAnalysisRun++;
       }
       _isSticky = false;
       _stickyCutoffOffset = null;
@@ -303,7 +315,14 @@ class _MovieScreenState extends State<MovieScreen> {
         _hasMore = next.isNotEmpty;
         _loading = false;
       });
-      if (_query.isEmpty && !_searchAll) unawaited(_preloadMore());
+      if (_isLiveTvMode && _query.isEmpty) {
+        // IPTV providers often paginate hundreds of channels. Keep loading
+        // pages in the background so the explicit analyzer covers the full
+        // source, not just whichever page happened to be visible.
+        unawaited(_preloadMore());
+      } else if (_query.isEmpty && !_searchAll) {
+        unawaited(_preloadMore());
+      }
       if (checkMode && _detectedMode == null) {
         await _askSourceMode(source, generation);
       }
@@ -322,16 +341,23 @@ class _MovieScreenState extends State<MovieScreen> {
     final source = _source;
     if (source == null || _preloading || !_hasMore) return;
     if (_items.length >= 400 ||
-        _isLiveTvMode ||
         Platform.environment.containsKey('FLUTTER_TEST')) {
       return;
     }
     _preloading = true;
     final generation = _generation;
     try {
-      for (var page = _page;
-          page <= 12 && _items.length < 400 && mounted && generation == _generation;
-          page++) {
+      final isIptv = _isLiveTvMode;
+      final maxPage = isIptv ? 200 : 12;
+      final targetCount = isIptv ? 1 << 30 : 400;
+      for (
+        var page = _page;
+        page <= maxPage &&
+            _items.length < targetCount &&
+            mounted &&
+            generation == _generation;
+        page++
+      ) {
         final batch = await _engine.fetchCatalog(
           repoId: source.repo.id,
           providerId: source.provider.id,
@@ -560,22 +586,85 @@ class _MovieScreenState extends State<MovieScreen> {
       SliverToBoxAdapter(
         child: Padding(
           padding: EdgeInsets.fromLTRB(20, 14, 20, 4),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.center,
             children: [
-              Text(
-                _source?.provider.name ?? '',
-                style: Theme.of(context).textTheme.titleMedium,
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      _source?.provider.name ?? '',
+                      style: Theme.of(context).textTheme.titleMedium,
+                    ),
+                    SizedBox(height: 3),
+                    Text(
+                      'IPTV · $count channels loaded',
+                      style: TextStyle(color: _colors.onSurfaceVariant),
+                    ),
+                  ],
+                ),
               ),
-              SizedBox(height: 3),
-              Text(
-                'IPTV · $count channels loaded',
-                style: TextStyle(color: _colors.onSurfaceVariant),
+              IconButton(
+                tooltip: 'Analyze all channels',
+                onPressed:
+                    (!_channelAnalysisDone &&
+                        _channelAnalysisKey != null &&
+                        _channelAnalysisKey ==
+                            '${_sourceId(_source)}|${_items.length}|$_generation')
+                    ? null
+                    : () => unawaited(_analyzeChannels(force: true)),
+                icon: Icon(
+                  (!_channelAnalysisDone && _channelAnalysisKey != null)
+                      ? Icons.hourglass_top_rounded
+                      : Icons.analytics_outlined,
+                  color: _colors.primary,
+                ),
               ),
             ],
           ),
         ),
       ),
+      if (_channelAnalysisKey != null && !_channelAnalysisDone)
+        SliverToBoxAdapter(
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(20, 12, 20, 0),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        _preloading
+                            ? 'Loading all channels…'
+                            : 'Analyzing channels… ${(_channelAnalysisProgress * 100).round()}%',
+                        style: TextStyle(
+                          color: _colors.onSurfaceVariant,
+                          fontSize: 11.5,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 8),
+                ClipRRect(
+                  borderRadius: BorderRadius.circular(6),
+                  child: LinearProgressIndicator(
+                    value: _preloading ? null : _channelAnalysisProgress,
+                    minHeight: 5,
+                    color: _colors.primary,
+                    backgroundColor: context.palette.tint(
+                      context.palette.primary,
+                      0.12,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
       if (languages.isNotEmpty || _channelLanguage != null)
         SliverToBoxAdapter(
           child: _channelFilters(
@@ -617,7 +706,7 @@ class _MovieScreenState extends State<MovieScreen> {
                 ? _retry()
                 : Column(
                     children: [
-                      if (visible.isEmpty)
+                      if (visible.isEmpty && _channelAnalysisDone)
                         Text(
                           filtered
                               ? 'No channels match these filters.'
@@ -673,6 +762,125 @@ class _MovieScreenState extends State<MovieScreen> {
     );
   }
 
+  /// Resolve provider detail pages and probe every loaded channel. Progress
+  /// remains visible until every catalog page and channel has been checked.
+  Future<void> _analyzeChannels({bool force = false}) async {
+    if (!_isLiveTvMode ||
+        _items.isEmpty ||
+        (!_channelAnalysisDone && _channelAnalysisKey != null))
+      return;
+    if (Platform.environment.containsKey('FLUTTER_TEST')) {
+      if (mounted) {
+        setState(() {
+          _liveChannelIds.clear();
+          _channelAnalysisDone = true;
+        });
+      }
+      return;
+    }
+    final key = '${_sourceId(_source)}|$_generation';
+    if (!force &&
+        _channelAnalysisKey == key &&
+        (_channelAnalysisDone || _channelAnalysisProgress > 0)) {
+      return;
+    }
+    _channelAnalysisKey = key;
+    final run = ++_channelAnalysisRun;
+    if (!mounted) return;
+    setState(() {
+      _liveChannelIds.clear();
+      _channelAnalysisProgress = 0;
+      _channelAnalysisDone = false;
+    });
+
+    // Wait for any first-page-triggered preload, then fetch remaining IPTV
+    // pages before analysis. This guarantees the user action scans all
+    // channels rather than whichever page was first rendered.
+    while (mounted && _preloading) {
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+    }
+    if (!mounted || run != _channelAnalysisRun) return;
+    await _preloadMore();
+    if (!mounted || run != _channelAnalysisRun) return;
+    final channels = List<MovieItem>.from(_items);
+    if (channels.isEmpty) {
+      setState(() => _channelAnalysisDone = true);
+      return;
+    }
+
+    var done = 0;
+    var next = 0;
+    Future<void> worker() async {
+      while (mounted && run == _channelAnalysisRun) {
+        final index = next++;
+        if (index >= channels.length) return;
+        final channel = channels[index];
+        List<MovieSource> candidates = channel.sources;
+        if (candidates.isEmpty ||
+            candidates.every((source) => source.streamUrl.trim().isEmpty)) {
+          try {
+            candidates = await _engine
+                .resolveStreams(channel, keepAllFormats: true)
+                .timeout(const Duration(seconds: 8));
+          } catch (_) {
+            candidates = const [];
+          }
+        }
+        if (!mounted || run != _channelAnalysisRun) return;
+
+        var playable = false;
+        final uniqueUrls = <String>{};
+        for (final source in candidates) {
+          final url = source.streamUrl.trim().isNotEmpty
+              ? source.streamUrl.trim()
+              : source.downloadUrl.trim();
+          if (url.isEmpty || !uniqueUrls.add(url)) continue;
+          if (await StreamFallbackService.probeLiveStream(
+            url,
+            headers: {
+              ...StreamFallbackService.streamHeadersFor(url),
+              ...source.headers,
+            },
+            timeout: const Duration(seconds: 4),
+          )) {
+            playable = true;
+            break;
+          }
+        }
+        if (!mounted || run != _channelAnalysisRun) return;
+        if (playable) _liveChannelIds.add(channel.detailUrl);
+        done++;
+        if (mounted) {
+          setState(
+            () => _channelAnalysisProgress =
+                done / (channels.length + (_preloading ? 1 : 0)),
+          );
+        }
+      }
+    }
+
+    await Future.wait(List.generate(6, (_) => worker()));
+    // _preloadMore() can extend the channel list while workers run. Drain the
+    // newly loaded tail too; repeat if another page arrived during that pass.
+    while (mounted && run == _channelAnalysisRun) {
+      final known = channels.map((item) => item.detailUrl).toSet();
+      final additions = _items
+          .where((item) => known.add(item.detailUrl))
+          .toList();
+      if (additions.isEmpty) break;
+      final before = channels.length;
+      channels.addAll(additions);
+      await Future.wait(List.generate(6, (_) => worker()));
+      if (channels.length == before) break;
+    }
+    if (mounted && run == _channelAnalysisRun) {
+      setState(() {
+        _channelAnalysisProgress = 1;
+        _channelAnalysisDone = true;
+      });
+    }
+  }
+
   Widget _channelTile(MovieItem channel) {
     return Material(
       color: Colors.transparent,
@@ -685,21 +893,64 @@ class _MovieScreenState extends State<MovieScreen> {
               aspectRatio: 1,
               child: ClipRRect(
                 borderRadius: BorderRadius.circular(14),
-                child: ColoredBox(
-                  color: context.palette.card,
-                  child: Padding(
-                    padding: EdgeInsets.all(13),
-                    child: SmartNetworkImage(
-                      url: channel.posterUrl,
-                      fallbackUrl: channel.backdropUrl,
-                      fit: BoxFit.contain,
-                      placeholder: Icon(
-                        Icons.live_tv_rounded,
-                        color: _colors.primary,
-                        size: 28,
+                child: Stack(
+                  fit: StackFit.expand,
+                  children: [
+                    ColoredBox(
+                      color: context.palette.card,
+                      child: Padding(
+                        padding: EdgeInsets.all(13),
+                        child: SmartNetworkImage(
+                          url: channel.posterUrl,
+                          fallbackUrl: channel.backdropUrl,
+                          fit: BoxFit.contain,
+                          placeholder: Icon(
+                            Icons.live_tv_rounded,
+                            color: _colors.primary,
+                            size: 28,
+                          ),
+                        ),
                       ),
                     ),
-                  ),
+                    if (_liveChannelIds.contains(channel.detailUrl))
+                      Positioned(
+                        top: 6,
+                        right: 6,
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 6,
+                            vertical: 3,
+                          ),
+                          decoration: BoxDecoration(
+                            color: Colors.red.shade700,
+                            borderRadius: BorderRadius.circular(6),
+                            boxShadow: [
+                              BoxShadow(
+                                color: context.palette.shadowAt(0.35),
+                                blurRadius: 8,
+                                offset: const Offset(0, 2),
+                              ),
+                            ],
+                          ),
+                          child: const Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(Icons.circle, color: Colors.white, size: 6),
+                              SizedBox(width: 4),
+                              Text(
+                                'LIVE',
+                                style: TextStyle(
+                                  color: Colors.white,
+                                  fontSize: 8.5,
+                                  fontWeight: FontWeight.w900,
+                                  letterSpacing: 0.4,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                  ],
                 ),
               ),
             ),
@@ -727,9 +978,8 @@ class _MovieScreenState extends State<MovieScreen> {
   }
 
   void _openProviderHub() {
-    Navigator.of(context).push(
-      MaterialPageRoute(builder: (_) => ZangetsuProvidersHubScreen()),
-    );
+    Navigator.of(context)
+        .push(MaterialPageRoute(builder: (_) => ZangetsuProvidersHubScreen()));
   }
 
   Future<void> _pickSource() async {
@@ -850,15 +1100,15 @@ class _MovieScreenState extends State<MovieScreen> {
       isScrollControlled: true,
       builder: (context) => ClipRect(
         child: _genreSheet(
-        list,
-        canDiscover:
-            (_source?.provider.cloudStreamUrl.isNotEmpty ?? false) &&
-            _items.any(
-              (movie) =>
-                  movie.repoId == _source?.repo.id &&
-                  movie.providerId == _source?.provider.id &&
-                  !_genreLookups.contains(movie.detailUrl),
-            ),
+          list,
+          canDiscover:
+              (_source?.provider.cloudStreamUrl.isNotEmpty ?? false) &&
+              _items.any(
+                (movie) =>
+                    movie.repoId == _source?.repo.id &&
+                    movie.providerId == _source?.provider.id &&
+                    !_genreLookups.contains(movie.detailUrl),
+              ),
         ),
       ),
     );
@@ -1239,15 +1489,15 @@ class _MovieScreenState extends State<MovieScreen> {
     VoidCallback seeAll([String tab = 'All']) => _source == null
         ? () => FilterScreen.show(context, initialGenre: _genre)
         : () => SourceLibraryScreen.show(
-              context,
-              repoId: _source!.repo.id,
-              providerId: _source!.provider.id,
-              title: tab == 'All' ? _source!.provider.name : tab,
-              initialTab: 'All',
-              // Section carousels pass their own catalog-group label here so
-              // "All" opens exactly that section instead of the full library.
-              initialSection: tab == 'All' ? null : tab,
-            );
+            context,
+            repoId: _source!.repo.id,
+            providerId: _source!.provider.id,
+            title: tab == 'All' ? _source!.provider.name : tab,
+            initialTab: 'All',
+            // Section carousels pass their own catalog-group label here so
+            // "All" opens exactly that section instead of the full library.
+            initialSection: tab == 'All' ? null : tab,
+          );
 
     final result = [
       for (final entry in sections.entries)
@@ -1348,10 +1598,7 @@ class _MovieScreenState extends State<MovieScreen> {
                           key: _inBodyOptionsKey,
                           child: Column(
                             mainAxisSize: MainAxisSize.min,
-                            children: [
-                              _categoryTiles(),
-                              _buildTagChips(),
-                            ],
+                            children: [_categoryTiles(), _buildTagChips()],
                           ),
                         ),
                       ),
@@ -1374,8 +1621,8 @@ class _MovieScreenState extends State<MovieScreen> {
                                       _ => 'Filtered Titles',
                                     })
                               : (_source != null
-                                  ? 'All from ${_source!.provider.name}'
-                                  : 'All titles'),
+                                    ? 'All from ${_source!.provider.name}'
+                                    : 'All titles'),
                           showSeeAll: filtered,
                         ),
                       ),
@@ -1412,8 +1659,9 @@ class _MovieScreenState extends State<MovieScreen> {
                                 : _failed
                                 ? _retry()
                                 : FilledButton.tonalIcon(
-                                    onPressed:
-                                        filtered ? _loadMoreMatches : _load,
+                                    onPressed: filtered
+                                        ? _loadMoreMatches
+                                        : _load,
                                     icon: const Icon(Icons.expand_more_rounded),
                                     label: const Text('Load more'),
                                   ),
@@ -1424,8 +1672,9 @@ class _MovieScreenState extends State<MovieScreen> {
                       const SliverToBoxAdapter(child: SizedBox(height: 24)),
                   ],
                   SliverToBoxAdapter(
-                    child:
-                        SizedBox(height: MediaQuery.paddingOf(context).bottom),
+                    child: SizedBox(
+                      height: MediaQuery.paddingOf(context).bottom,
+                    ),
                   ),
                 ],
               ),
@@ -1531,21 +1780,21 @@ class _MovieScreenState extends State<MovieScreen> {
   }
 
   Widget _headerActions() => Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          _headerActionButton(
-            tooltip: _isLiveTvMode ? 'Search channels' : 'Search movies',
-            icon: Icons.search_rounded,
-            onTap: () => setState(() => _searchOpen = true),
-          ),
-          const SizedBox(width: 6),
-          _headerActionButton(
-            tooltip: 'Change movie source',
-            icon: Icons.layers_outlined,
-            onTap: _pickSource,
-          ),
-        ],
-      );
+    mainAxisSize: MainAxisSize.min,
+    children: [
+      _headerActionButton(
+        tooltip: _isLiveTvMode ? 'Search channels' : 'Search movies',
+        icon: Icons.search_rounded,
+        onTap: () => setState(() => _searchOpen = true),
+      ),
+      const SizedBox(width: 6),
+      _headerActionButton(
+        tooltip: 'Change movie source',
+        icon: Icons.layers_outlined,
+        onTap: _pickSource,
+      ),
+    ],
+  );
 
   Widget _stickyFilterChips() {
     final p = context.palette;
@@ -1604,8 +1853,7 @@ class _MovieScreenState extends State<MovieScreen> {
 
   Widget _buildHeader(double topPadding) {
     final p = context.palette;
-    final headerHeight =
-        _isSticky ? topPadding + 104.0 : topPadding + 60.0;
+    final headerHeight = _isSticky ? topPadding + 104.0 : topPadding + 60.0;
 
     return AnimatedContainer(
       key: ValueKey<double>(headerHeight),
@@ -1614,9 +1862,7 @@ class _MovieScreenState extends State<MovieScreen> {
       height: headerHeight,
       decoration: BoxDecoration(
         color: p.tint(p.background, _isDark ? 0.90 : 0.96),
-        borderRadius: const BorderRadius.vertical(
-          bottom: Radius.circular(20),
-        ),
+        borderRadius: const BorderRadius.vertical(bottom: Radius.circular(20)),
         border: _isSticky || (_scroll.hasClients && _scroll.offset > 10)
             ? Border(
                 bottom: BorderSide(
@@ -1657,42 +1903,42 @@ class _MovieScreenState extends State<MovieScreen> {
                           child: Padding(
                             padding: const EdgeInsets.symmetric(horizontal: 14),
                             child: Row(
-                          children: [
-                            if (_isSticky) ...[
-                              _categoryIconButton(
-                                icon: Icons.movie_outlined,
-                                key: 'movie',
-                                tooltip: 'Movies',
-                              ),
-                              const SizedBox(width: 6),
-                              _categoryIconButton(
-                                icon: Icons.tv_rounded,
-                                key: 'series',
-                                tooltip: 'Series',
-                              ),
-                              const SizedBox(width: 6),
-                              _categoryIconButton(
-                                icon: Icons.animation_rounded,
-                                key: 'anime',
-                                tooltip: 'Anime',
-                              ),
-                            ] else ...[
-                              Text(
-                                _isLiveTvMode ? 'Live TV' : 'Movies',
-                                style: Theme.of(context)
-                                    .textTheme
-                                    .headlineMedium
-                                    ?.copyWith(
-                                      fontWeight: FontWeight.w800,
-                                      letterSpacing: -0.8,
-                                      fontSize: 22,
-                                    ),
-                              ),
-                            ],
-                            const Spacer(),
-                            _headerActions(),
-                          ],
-                        ),
+                              children: [
+                                if (_isSticky) ...[
+                                  _categoryIconButton(
+                                    icon: Icons.movie_outlined,
+                                    key: 'movie',
+                                    tooltip: 'Movies',
+                                  ),
+                                  const SizedBox(width: 6),
+                                  _categoryIconButton(
+                                    icon: Icons.tv_rounded,
+                                    key: 'series',
+                                    tooltip: 'Series',
+                                  ),
+                                  const SizedBox(width: 6),
+                                  _categoryIconButton(
+                                    icon: Icons.animation_rounded,
+                                    key: 'anime',
+                                    tooltip: 'Anime',
+                                  ),
+                                ] else ...[
+                                  Text(
+                                    _isLiveTvMode ? 'Live TV' : 'Movies',
+                                    style: Theme.of(context)
+                                        .textTheme
+                                        .headlineMedium
+                                        ?.copyWith(
+                                          fontWeight: FontWeight.w800,
+                                          letterSpacing: -0.8,
+                                          fontSize: 22,
+                                        ),
+                                  ),
+                                ],
+                                const Spacer(),
+                                _headerActions(),
+                              ],
+                            ),
                           ),
                         ),
                       ),
@@ -1864,9 +2110,9 @@ class _MovieScreenState extends State<MovieScreen> {
     return switch (tag) {
       'Korean' =>
         text.contains('korean') ||
-        text.contains('korea') ||
-        text.contains('k-drama') ||
-        text.contains('kdrama'),
+            text.contains('korea') ||
+            text.contains('k-drama') ||
+            text.contains('kdrama'),
       'Bengali' => text.contains('bengali') || text.contains('bangla'),
       'Hindi' => text.contains('hindi'),
       'English' => text.contains('english') || text.contains('hollywood'),
@@ -1908,9 +2154,7 @@ class _MovieScreenState extends State<MovieScreen> {
               ),
               backgroundColor: selected ? p.primary : p.card,
               side: BorderSide(color: selected ? p.primary : p.border),
-              onPressed: () => setState(
-                () => _tag = selected ? null : tag,
-              ),
+              onPressed: () => setState(() => _tag = selected ? null : tag),
             );
           },
         ),
@@ -2362,8 +2606,9 @@ class _SourcePickerSheetState extends State<_SourcePickerSheet> {
                       : context.palette.textSecondary,
                   onPressed: () {
                     setState(() => _showAdult = !_showAdult);
-                    SettingsService.instance
-                        .setShowAdultRepositories(_showAdult);
+                    SettingsService.instance.setShowAdultRepositories(
+                      _showAdult,
+                    );
                   },
                 ),
                 if (sources.isNotEmpty)
@@ -2438,7 +2683,9 @@ class _SourcePickerSheetState extends State<_SourcePickerSheet> {
                     Icon(
                       Icons.extension_off_rounded,
                       size: 38,
-                      color: context.palette.textSecondary.withValues(alpha: 0.5),
+                      color: context.palette.textSecondary.withValues(
+                        alpha: 0.5,
+                      ),
                     ),
                     const SizedBox(height: 10),
                     Text(
@@ -2499,13 +2746,16 @@ class _SourcePickerSheetState extends State<_SourcePickerSheet> {
                                     borderRadius: BorderRadius.circular(11),
                                   ),
                                   child: Center(
-                                    child: ProviderLogo(provider: source.provider),
+                                    child: ProviderLogo(
+                                      provider: source.provider,
+                                    ),
                                   ),
                                 ),
                                 const SizedBox(width: 12),
                                 Expanded(
                                   child: Column(
-                                    crossAxisAlignment: CrossAxisAlignment.start,
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.start,
                                     children: [
                                       Text(
                                         source.provider.name,
@@ -2524,9 +2774,9 @@ class _SourcePickerSheetState extends State<_SourcePickerSheet> {
                                             Container(
                                               padding:
                                                   const EdgeInsets.symmetric(
-                                                horizontal: 5,
-                                                vertical: 1,
-                                              ),
+                                                    horizontal: 5,
+                                                    vertical: 1,
+                                                  ),
                                               decoration: BoxDecoration(
                                                 color: context.palette.critical
                                                     .withValues(alpha: 0.14),
@@ -2536,7 +2786,8 @@ class _SourcePickerSheetState extends State<_SourcePickerSheet> {
                                               child: Text(
                                                 '18+',
                                                 style: TextStyle(
-                                                  color: context.palette.critical,
+                                                  color:
+                                                      context.palette.critical,
                                                   fontSize: 9,
                                                   fontWeight: FontWeight.w700,
                                                 ),
@@ -2550,7 +2801,9 @@ class _SourcePickerSheetState extends State<_SourcePickerSheet> {
                                               maxLines: 1,
                                               overflow: TextOverflow.ellipsis,
                                               style: TextStyle(
-                                                color: context.palette.textSecondary,
+                                                color: context
+                                                    .palette
+                                                    .textSecondary,
                                                 fontSize: 11,
                                               ),
                                             ),
